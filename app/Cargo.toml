@@ -12,7 +12,9 @@ categories = ["visualization", "gui", "science"]
 publish = true
 
 [dependencies]
-ply-engine = { version = "1.1", features = ["net", "net-json", "storage", "built-in-shaders", "text-styling"] }
+iced = { version = "0.14", features = ["wgpu", "canvas", "image", "tokio", "advanced", "svg"] }
+directories = "6"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip"] }
 nexrad-data = "=1.0.0-rc.7"
 nexrad-model = "=1.0.0-rc.2"
 # Direct dep so we can read Nyquist velocity off the Message 31 Radial Data
@@ -44,6 +46,7 @@ objc2-core-location = { version = "0.3", features = ["CLLocation", "CLLocationMa
 [dev-dependencies]
 fontdue = "=0.9.3"
 criterion = "0.5"
+iced_test = "0.14"
 
 [[bench]]
 name = "rasterize"

@@ -3,8 +3,7 @@
 //! the disclaimer, and intensity-chart scaling. Pure: no drawing calls.
 
 use crate::adeck::{GuidanceStore, IntensitySeries, ModelGroup, StormGuidance};
-use crate::geo;
-use ply_engine::prelude::Vec2;
+use crate::geo::{self, Vec2};
 
 /// Saffir-Simpson wind category of a forecast point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

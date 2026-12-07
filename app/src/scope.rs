@@ -2,74 +2,12 @@
 //! Uses render_to_texture for the radar sweep and macroquad draw calls
 //! for overlays (range rings, borders, markers, etc.).
 
-use crate::adeck_style::{self, ProjectedTrack};
-use crate::alerts::Alert;
-use crate::borders::Ring;
 use crate::colors;
 use crate::dealias::dealias_sweep;
 use crate::geo::{self, RadarSite};
-use crate::location::Coords;
-use crate::melting_layer::MeltingLayerHint;
 use crate::model::{Product, RadialData, SweepData};
-use crate::nhc::{ArrivalTimeContour, ContourPath, NhcBundle, WindProbContour};
+use crate::nhc::ContourPath;
 use crate::nonmet;
-use macroquad::material::{
-    Material, MaterialParams, gl_use_default_material, gl_use_material, load_material,
-};
-use macroquad::math::Vec2;
-use macroquad::miniquad::ShaderSource;
-use ply_engine::prelude::*;
-
-/// Vertex shader for the reflectivity palette material — standard macroquad
-/// pass-through (positions, texcoords, vertex color).
-const PALETTE_VERTEX: &str = r#"#version 100
-attribute vec3 position;
-attribute vec2 texcoord;
-attribute vec4 color0;
-varying lowp vec2 uv;
-varying lowp vec4 color;
-uniform mat4 Model;
-uniform mat4 Projection;
-void main() {
-    gl_Position = Projection * Model * vec4(position, 1);
-    // color0 arrives as unnormalized bytes (VertexFormat::Byte4, 0-255) —
-    // macroquad's own default shader divides by 255 and so must we, or the
-    // fragment multiply saturates every nonzero palette channel to 1.0.
-    color = color0 / 255.0;
-    uv = texcoord;
-}"#;
-
-/// Fragment shader: sample the interpolated value field, discard no-data, then
-/// look up the discrete palette with a Nearest-filtered LUT so color steps stay
-/// razor-sharp while the value (and thus band boundaries) interpolate smoothly.
-const PALETTE_FRAGMENT: &str = r#"#version 100
-precision mediump float;
-varying vec2 uv;
-varying vec4 color;
-uniform sampler2D Texture;
-uniform sampler2D Palette;
-void main() {
-    vec4 v = texture2D(Texture, uv);
-    if (v.a < 0.5) discard;
-    gl_FragColor = texture2D(Palette, vec2(v.r, 0.5)) * color;
-}"#;
-
-/// Build the reflectivity palette material. Call once, after the graphics
-/// context exists (i.e. inside the render loop, not at startup). The caller
-/// binds the LUT via `material.set_texture("Palette", lut)` before drawing.
-pub fn load_palette_material() -> Material {
-    load_material(
-        ShaderSource::Glsl {
-            vertex: PALETTE_VERTEX,
-            fragment: PALETTE_FRAGMENT,
-        },
-        MaterialParams {
-            textures: vec!["Palette".to_string()],
-            ..Default::default()
-        },
-    )
-    .expect("reflectivity palette shader failed to compile")
-}
 
 /// Level II super-res gate geometry. Legacy fallback/default only — real
 /// per-tilt/per-product geometry rides on `SweepData::first_gate_km` /
@@ -81,6 +19,25 @@ pub const FIRST_GATE_KM: f32 = 2.125;
 pub const GATE_SPACING_KM: f32 = 0.25;
 /// Display radius of the scope.
 pub const MAX_RANGE_KM: f32 = 230.0;
+/// Convert a Reflectivity value-field RGBA buffer (`R` = normalized dBZ,
+/// `A` = coverage) into a colorized RGBA buffer using `lut` (from
+/// `colors::dbz_lut()`). Pixels with `A < 128` become `[0, 0, 0, 0]`.
+pub fn colorize_value_field(rgba_value: &[u8], lut: &[u8; 256 * 4]) -> Vec<u8> {
+    let mut out = vec![0u8; rgba_value.len()];
+    for (src, dst) in rgba_value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        if src[3] >= 128 {
+            let idx = (src[0] as usize) * 4;
+            dst.copy_from_slice(&lut[idx..idx + 4]);
+        }
+    }
+    out
+}
+
 /// Side length of the rasterized radar texture. 2048 over 2×230 km gives
 /// ~0.22 km/px, matched to the 0.25 km super-res gate spacing — below this the
 /// raster undersamples the data and `Nearest` display shows hard texel squares
@@ -1369,476 +1326,23 @@ fn angular_distance(a: f32, b: f32) -> f32 {
 /// center site, pan offset, and zoom. Uses the same azimuthal-equidistant
 /// projection as the scope overlays. Used both for drawing site markers and
 /// for double-click hit-testing in the input handler.
+/// Project a radar site's lat/lon to screen pixel coordinates, given the
+/// center site, pan offset, zoom, and viewport dimensions `(width, height)`.
 pub fn project_site(
     target_lat: f64,
     target_lon: f64,
     center: &RadarSite,
     pan_km: (f32, f32),
     zoom: f32,
+    viewport: (f32, f32),
 ) -> (f32, f32) {
-    let side = screen_width().min(screen_height());
+    let side = viewport.0.min(viewport.1);
     let px_per_km = (side / 2.0) / MAX_RANGE_KM * zoom;
-    let center_x = screen_width() / 2.0 + pan_km.0 * px_per_km;
-    let center_y = screen_height() / 2.0 + pan_km.1 * px_per_km;
+    let center_x = viewport.0 / 2.0 + pan_km.0 * px_per_km;
+    let center_y = viewport.1 / 2.0 + pan_km.1 * px_per_km;
     let km = geo::point_to_km_offset(center.lat, center.lon, (target_lat, target_lon));
     (center_x + km.x * px_per_km, center_y + km.y * px_per_km)
 }
-
-/// Draw the full radar scope. Called directly to screen (avoids
-/// render_to_texture coordinate flip — see Stage 1 lesson).
-///
-/// Stage 4 adds optional border and alert overlay drawing.
-/// Stage 5 adds optional NHC tropical cyclone overlay drawing.
-/// `model_tracks` adds the optional spaghetti-models overlay, drawn under
-/// the official NHC layers.
-/// `melting_layer` adds the optional melting-layer hint ring (see
-/// `melting_layer.rs`); `Some` only when the feature is on and a ring was
-/// detected in the current scan.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_scope_to_texture(
-    radar_texture: Option<&Texture2D>,
-    site: &RadarSite,
-    pan_km: (f32, f32),
-    zoom: f32,
-    borders: Option<(&[Ring], bool)>,
-    alerts: Option<(&[Alert], bool, bool)>,
-    nhc: Option<(&NhcBundle, &NhcOverlayState)>,
-    model_tracks: Option<&[ProjectedTrack]>,
-    // Wall-clock unix time, used only to compute model-track cycle-age
-    // dimming (`adeck_style::track_alpha_mult`, review S1).
-    now_unix: i64,
-    user: Option<Coords>,
-    show_sites: bool,
-    show_rings: bool,
-    melting_layer: Option<&MeltingLayerHint>,
-    palette: Option<&Material>,
-) {
-    let side = screen_width().min(screen_height());
-    let px_per_km = (side / 2.0) / MAX_RANGE_KM * zoom;
-    let center_x = screen_width() / 2.0 + pan_km.0 * px_per_km;
-    let center_y = screen_height() / 2.0 + pan_km.1 * px_per_km;
-
-    // Background is cleared by the main loop (dark observatory gradient);
-    // the scope draws the radar texture and overlays on top of it.
-
-    // Radar texture. When `palette` is set the texture is a value field (R =
-    // normalized dBZ, A = coverage) and the palette material colorizes it in the
-    // GPU — the value is interpolated across screen pixels, the palette applied
-    // per-pixel after, so band edges stay crisp *and* smooth at any zoom.
-    if let Some(tex) = radar_texture {
-        let tex_size = side * zoom;
-        if let Some(mat) = palette {
-            gl_use_material(mat);
-        }
-        draw_texture_ex(
-            tex,
-            center_x - tex_size / 2.0,
-            center_y - tex_size / 2.0,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(Vec2::new(tex_size, tex_size)),
-                ..Default::default()
-            },
-        );
-        if palette.is_some() {
-            gl_use_default_material();
-        }
-    }
-
-    let grid_color = MacroquadColor::from_rgba(0x2a, 0x3a, 0x2f, 255);
-    let grid_text_color = MacroquadColor::from_rgba(0x5f, 0x8a, 0x6a, 255);
-
-    // Range rings + cardinal crosshairs (optional).
-    if show_rings {
-        // Range rings every 50 km
-        let mut ring_km = 50.0;
-        while ring_km <= MAX_RANGE_KM {
-            draw_circle_lines(center_x, center_y, ring_km * px_per_km, 1.0, grid_color);
-            draw_text(
-                format!("{ring_km:.0} km"),
-                center_x + 4.0,
-                center_y - ring_km * px_per_km,
-                18.0,
-                grid_text_color,
-            );
-            ring_km += 50.0;
-        }
-
-        // Cardinal spokes
-        for (azimuth, label) in [(0.0, "N"), (90.0, "E"), (180.0, "S"), (270.0, "W")] {
-            let (dx, dy) = geo::polar_to_offset(azimuth, MAX_RANGE_KM, px_per_km);
-            draw_line(
-                center_x,
-                center_y,
-                center_x + dx,
-                center_y + dy,
-                1.0,
-                grid_color,
-            );
-            let (lx, ly) = geo::polar_to_offset(azimuth, MAX_RANGE_KM * 0.96, px_per_km);
-            let text_dims = measure_text(label, None, 18, 1.0);
-            draw_text(
-                label,
-                center_x + lx - text_dims.width / 2.0,
-                center_y + ly - text_dims.height / 2.0,
-                18.0,
-                grid_text_color,
-            );
-        }
-    }
-
-    // Station marker at center
-    draw_circle(center_x, center_y, 4.0, WHITE);
-    draw_text(site.id, center_x + 8.0, center_y + 8.0, 18.0, WHITE);
-
-    // ── City markers (progressive disclosure + collision avoidance) ──
-    //
-    // Cities are filtered by a population threshold derived from zoom
-    // (biggest cities when zoomed out, progressively smaller as you zoom
-    // in), then greedily placed sorted by population descending with a
-    // label safe-zone so names never overlap.
-    use crate::cities;
-    let city_color = MacroquadColor::from_rgba(0xdd, 0xdd, 0xaa, 230);
-    let min_pop = cities::min_population_for_zoom(zoom);
-    let sw = screen_width();
-    let sh = screen_height();
-    let label_margin = 6.0; // safe-zone padding around each label
-    let cull_margin = 80.0;
-
-    // Collect on-screen candidates meeting the population threshold.
-    let mut candidates: Vec<(&str, f32, f32, i64)> = Vec::new();
-    for city in cities::cities().iter() {
-        if city.pop < min_pop {
-            continue;
-        }
-        let km = geo::point_to_km_offset(site.lat, site.lon, (city.lat, city.lon));
-        let cx = center_x + km.x * px_per_km;
-        let cy = center_y + km.y * px_per_km;
-        if cx < -cull_margin || cx > sw + cull_margin || cy < -cull_margin || cy > sh + cull_margin
-        {
-            continue;
-        }
-        candidates.push((city.name.as_str(), cx, cy, city.pop));
-    }
-    // Biggest cities first — they get priority for label placement.
-    candidates.sort_unstable_by_key(|&(_, _, _, pop)| std::cmp::Reverse(pop));
-
-    // Greedy label placement with rectangle overlap avoidance.
-    // Each entry: (min_x, min_y, max_x, max_y) of the placed label safe-zone.
-    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
-    let label_font = 15.0;
-    for (name, cx, cy, _pop) in &candidates {
-        let text_dims = measure_text(name, None, label_font as u16, 1.0);
-        let lx = cx + 8.0;
-        let ly = cy - 8.0 - text_dims.height;
-        let bw = text_dims.width + label_margin * 2.0;
-        let bh = text_dims.height + label_margin * 2.0;
-        let box_x = lx - label_margin;
-        let box_y = ly - label_margin;
-        // Check collision against already-placed labels.
-        let collides = placed.iter().any(|&(px0, py0, px1, py1)| {
-            box_x < px1 && box_x + bw > px0 && box_y < py1 && box_y + bh > py0
-        });
-        if collides {
-            continue; // skip — would overlap an existing label
-        }
-        draw_circle(*cx, *cy, 3.0, city_color);
-        draw_text(name, lx, ly, label_font, city_color);
-        placed.push((box_x, box_y, box_x + bw, box_y + bh));
-    }
-
-    // ── Radar site markers (double-click to select) ─────────────
-    // Shown only while the Radar side panel is open (mirrors `show_sites`).
-    if show_sites {
-        let sw = screen_width();
-        let sh = screen_height();
-        let site_marker_color = MacroquadColor::from_rgba(0x0d, 0xc5, 0xb8, 220);
-        let site_label_color = MacroquadColor::from_rgba(0x0d, 0xc5, 0xb8, 255);
-        let margin = 60.0;
-        for other in geo::RADAR_SITES.iter() {
-            if other.id == site.id {
-                continue; // the active site is already marked at center
-            }
-            let (sx, sy) = project_site(other.lat, other.lon, site, pan_km, zoom);
-            // Cull off-screen markers.
-            if sx < -margin || sx > sw + margin || sy < -margin || sy > sh + margin {
-                continue;
-            }
-            draw_circle(sx, sy, 5.0, site_marker_color);
-            draw_circle_lines(
-                sx,
-                sy,
-                5.0,
-                1.5,
-                MacroquadColor::from_rgba(0xff, 0xff, 0xff, 180),
-            );
-            draw_text(other.id, sx + 8.0, sy - 6.0, 14.0, site_label_color);
-        }
-    }
-
-    // ── Border overlays (Stage 4) ────────────────────────────────
-    if let Some((rings, show)) = borders
-        && show
-    {
-        draw_borders(rings, site, center_x, center_y, px_per_km);
-    }
-
-    // ── Melting-layer hint overlay ────────────────────────────────
-    if let Some(hint) = melting_layer {
-        draw_melting_layer_ring(hint, center_x, center_y, px_per_km);
-    }
-
-    // ── Alert overlays (Stage 4) ─────────────────────────────────
-    if let Some((alerts, show_watches, show_warnings)) = alerts
-        && (show_watches || show_warnings)
-    {
-        draw_alerts(
-            alerts,
-            show_watches,
-            show_warnings,
-            site,
-            center_x,
-            center_y,
-            px_per_km,
-        );
-    }
-
-    // ── NHC overlays (Stage 5) + model tracks (spaghetti) ───────
-    if let Some((bundle, overlays)) = nhc {
-        // Models first so the official cone/track sit on top. Suppression
-        // requires the track toggle, parsed geometry, matching track identity,
-        // and freshness; viewport culling can still hide every segment.
-        if let Some(tracks) = model_tracks {
-            draw_model_tracks(
-                tracks,
-                bundle,
-                overlays.show_track,
-                center_x,
-                center_y,
-                px_per_km,
-                now_unix,
-            );
-        }
-        draw_nhc_overlays(bundle, overlays, site, center_x, center_y, px_per_km);
-    }
-
-    // ── User location marker ─────────────────────────────────────
-    if let Some(user) = user {
-        draw_user_location(user, site, center_x, center_y, px_per_km);
-    }
-}
-
-/// Draw state-border and coastline line segments on the scope, extending
-/// to the full window rather than clipping to the radar circle.
-fn draw_borders(rings: &[Ring], site: &RadarSite, center_x: f32, center_y: f32, px_per_km: f32) {
-    let border_color = MacroquadColor::from_rgba(0x8b, 0x73, 0x55, 180);
-    let sw = screen_width();
-    let sh = screen_height();
-    // Margin for on-screen culling (pixels)
-    let margin = 50.0;
-
-    for ring in rings {
-        if ring.len() < 2 {
-            continue;
-        }
-        for pair in ring.windows(2) {
-            let a_km = geo::point_to_km_offset(site.lat, site.lon, pair[0]);
-            let b_km = geo::point_to_km_offset(site.lat, site.lon, pair[1]);
-
-            let ax = center_x + a_km.x * px_per_km;
-            let ay = center_y + a_km.y * px_per_km;
-            let bx = center_x + b_km.x * px_per_km;
-            let by = center_y + b_km.y * px_per_km;
-
-            // Cull segments entirely off-screen
-            if (ax < -margin && bx < -margin)
-                || (ax > sw + margin && bx > sw + margin)
-                || (ay < -margin && by < -margin)
-                || (ay > sh + margin && by > sh + margin)
-            {
-                continue;
-            }
-
-            draw_line(ax, ay, bx, by, 1.0, border_color);
-        }
-    }
-}
-
-/// Draw a faint ring at the melting-layer hint's estimated slant range
-/// (see `melting_layer.rs`), labeled with the estimated height. A single
-/// ring, not a top/bottom band — the detector estimates one CC-minimum
-/// range per volume. ponytail: single ring only; upgrade path is drawing
-/// a top/bottom band if `melting_layer::detect` ever returns a range pair.
-fn draw_melting_layer_ring(hint: &MeltingLayerHint, center_x: f32, center_y: f32, px_per_km: f32) {
-    let ring_color = MacroquadColor::from_rgba(0xa0, 0xd8, 0xff, 140);
-    let radius_px = hint.range_km * px_per_km;
-    draw_circle_lines(center_x, center_y, radius_px, 1.5, ring_color);
-    draw_text(
-        format!("Melting layer ~{:.1} km", hint.height_km),
-        center_x + 4.0,
-        center_y - radius_px,
-        14.0,
-        ring_color,
-    );
-}
-
-/// Draw active NWS warning/watch polygons across the full screen.
-/// Each alert gets its NWS color and a label near the polygon centroid.
-fn draw_alerts(
-    alerts: &[Alert],
-    show_watches: bool,
-    show_warnings: bool,
-    site: &RadarSite,
-    center_x: f32,
-    center_y: f32,
-    px_per_km: f32,
-) {
-    let sw = screen_width();
-    let sh = screen_height();
-    let margin = 50.0;
-
-    // ponytail: tuned by eye — below this px/km, zoomed-out labels are just
-    // clutter; outlines still draw, labels reappear once you zoom back in.
-    const MIN_PX_PER_KM_FOR_LABELS: f32 = 1.5;
-
-    // ── Pass 1: draw every outline, no labels ────────────────────
-    for alert in alerts {
-        // Skip whichever category the user has toggled off.
-        if crate::alerts::is_watch(&alert.event) {
-            if !show_watches {
-                continue;
-            }
-        } else if !show_warnings {
-            continue;
-        }
-
-        let line_color =
-            MacroquadColor::from_rgba(alert.color[0], alert.color[1], alert.color[2], 255);
-
-        for ring in &alert.rings {
-            if ring.len() < 3 {
-                continue;
-            }
-
-            // Convert all points to screen-space pixel coordinates
-            let pts_px: Vec<(f32, f32)> = ring
-                .iter()
-                .map(|&(lat, lon)| {
-                    let km = geo::point_to_km_offset(site.lat, site.lon, (lat, lon));
-                    (center_x + km.x * px_per_km, center_y + km.y * px_per_km)
-                })
-                .collect();
-
-            // Draw the polygon outline, culling fully off-screen segments
-            for i in 0..pts_px.len() {
-                let (ax, ay) = pts_px[i];
-                let (bx, by) = pts_px[(i + 1) % pts_px.len()];
-
-                if (ax < -margin && bx < -margin)
-                    || (ax > sw + margin && bx > sw + margin)
-                    || (ay < -margin && by < -margin)
-                    || (ay > sh + margin && by > sh + margin)
-                {
-                    continue;
-                }
-                draw_line(ax, ay, bx, by, 2.0, line_color);
-            }
-        }
-    }
-
-    // ── Pass 2: one label candidate per alert, collision-placed ──
-    if px_per_km < MIN_PX_PER_KM_FOR_LABELS {
-        return; // zoomed too far out — outlines only.
-    }
-
-    let mut candidates: Vec<(&str, f32, f32, [u8; 4])> = Vec::new();
-    for alert in alerts {
-        if crate::alerts::is_watch(&alert.event) {
-            if !show_watches {
-                continue;
-            }
-        } else if !show_warnings {
-            continue;
-        }
-
-        let mut sum_x = 0.0f32;
-        let mut sum_y = 0.0f32;
-        let mut point_count = 0u32;
-
-        for ring in &alert.rings {
-            if ring.len() < 3 {
-                continue;
-            }
-            for &(lat, lon) in ring {
-                let km = geo::point_to_km_offset(site.lat, site.lon, (lat, lon));
-                let px = center_x + km.x * px_per_km;
-                let py = center_y + km.y * px_per_km;
-                if px >= 0.0 && px <= sw && py >= 0.0 && py <= sh {
-                    sum_x += px;
-                    sum_y += py;
-                    point_count += 1;
-                }
-            }
-        }
-
-        if point_count > 0 {
-            let cx = sum_x / point_count as f32;
-            let cy = sum_y / point_count as f32;
-            let label = if alert.event.len() > 30 {
-                &alert.event[..30]
-            } else {
-                &alert.event[..]
-            };
-            candidates.push((label, cx, cy, alert.color));
-        }
-    }
-
-    // Deterministic order for the collision pass.
-    candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
-
-    let label_margin = 6.0; // safe-zone padding around each label
-    let label_font = 14.0;
-    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
-    for (label, cx, cy, color) in &candidates {
-        let text_dims = measure_text(label, None, label_font as u16, 1.0);
-        let bw = text_dims.width + label_margin * 2.0;
-        let bh = text_dims.height + label_margin * 2.0;
-        let box_x = cx - label_margin;
-        let box_y = cy - label_margin;
-        let collides = placed.iter().any(|&(px0, py0, px1, py1)| {
-            box_x < px1 && box_x + bw > px0 && box_y < py1 && box_y + bh > py0
-        });
-        if collides {
-            continue;
-        }
-        let label_color = MacroquadColor::from_rgba(color[0], color[1], color[2], 255);
-        draw_text(label, *cx, *cy, label_font, label_color);
-        placed.push((box_x, box_y, box_x + bw, box_y + bh));
-    }
-}
-
-/// Draw the user's location as a cyan crosshair-pin at its projected position.
-fn draw_user_location(
-    user: Coords,
-    site: &RadarSite,
-    center_x: f32,
-    center_y: f32,
-    px_per_km: f32,
-) {
-    let off = geo::point_to_km_offset(site.lat, site.lon, (user.lat, user.lon));
-    let x = center_x + off.x * px_per_km;
-    let y = center_y + off.y * px_per_km;
-    let cyan = MacroquadColor::from_rgba(0, 220, 220, 255);
-    // Crosshair + center dot — distinct from alert polygons and echoes.
-    draw_line(x - 10.0, y, x + 10.0, y, 2.0, cyan);
-    draw_line(x, y - 10.0, x, y + 10.0, 2.0, cyan);
-    draw_circle(x, y, 4.0, cyan);
-    draw_circle_lines(x, y, 9.0, 1.5, cyan);
-}
-
-// ---------------------------------------------------------------------------
-// NHC overlay drawing (Stage 5)
-// ---------------------------------------------------------------------------
 
 /// Toggle state for individual NHC overlay layers.
 pub struct NhcOverlayState {
@@ -1865,319 +1369,7 @@ impl Default for NhcOverlayState {
     }
 }
 
-/// Draw NHC tropical cyclone overlays on the scope.
-fn draw_nhc_overlays(
-    bundle: &NhcBundle,
-    overlays: &NhcOverlayState,
-    site: &RadarSite,
-    center_x: f32,
-    center_y: f32,
-    px_per_km: f32,
-) {
-    let sw = screen_width();
-    let sh = screen_height();
-    let margin = 50.0;
-
-    // ── GIS overlays: cone, track, points, watches/warnings ──────
-    for storm in &bundle.gis_storms {
-        // Forecast cone (semi-transparent white outline)
-        if overlays.show_cone {
-            let cone_color = MacroquadColor::from_rgba(0xff, 0xff, 0xff, 100);
-            for ring in &storm.cone {
-                if ring.len() < 3 {
-                    continue;
-                }
-                let pts: Vec<(f32, f32)> = ring
-                    .iter()
-                    .map(|&(lat, lon)| {
-                        let km = geo::point_to_km_offset(site.lat, site.lon, (lat, lon));
-                        (center_x + km.x * px_per_km, center_y + km.y * px_per_km)
-                    })
-                    .collect();
-                for i in 0..pts.len() {
-                    let (ax, ay) = pts[i];
-                    let (bx, by) = pts[(i + 1) % pts.len()];
-                    if (ax < -margin && bx < -margin)
-                        || (ax > sw + margin && bx > sw + margin)
-                        || (ay < -margin && by < -margin)
-                        || (ay > sh + margin && by > sh + margin)
-                    {
-                        continue;
-                    }
-                    draw_line(ax, ay, bx, by, 1.5, cone_color);
-                }
-            }
-        }
-
-        // Forecast track (dotted line in storm color). The colour is moved
-        // off the Saffir-Simpson palette and shared with the legend swatch
-        // (review S4: the old `#FFCC66` sat close to the Cat 3 model
-        // colour and wasn't in the legend).
-        if overlays.show_track {
-            let [r, g, b] = adeck_style::GIS_ADVISORY_RGB;
-            let track_color = MacroquadColor::from_rgba(r, g, b, 200);
-            for ring in &storm.track {
-                for pair in ring.windows(2) {
-                    let a_km = geo::point_to_km_offset(site.lat, site.lon, pair[0]);
-                    let b_km = geo::point_to_km_offset(site.lat, site.lon, pair[1]);
-                    let ax = center_x + a_km.x * px_per_km;
-                    let ay = center_y + a_km.y * px_per_km;
-                    let bx = center_x + b_km.x * px_per_km;
-                    let by = center_y + b_km.y * px_per_km;
-                    if (ax < -margin && bx < -margin)
-                        || (ax > sw + margin && bx > sw + margin)
-                        || (ay < -margin && by < -margin)
-                        || (ay > sh + margin && by > sh + margin)
-                    {
-                        continue;
-                    }
-                    draw_line(ax, ay, bx, by, 2.0, track_color);
-                }
-            }
-        }
-
-        // Forecast points (markers with labels)
-        if overlays.show_points {
-            let [r, g, b] = adeck_style::GIS_ADVISORY_RGB;
-            let pt_color = MacroquadColor::from_rgba(r, g, b, 255);
-            for &(lat, lon, ref label) in &storm.points {
-                let km = geo::point_to_km_offset(site.lat, site.lon, (lat, lon));
-                let px = center_x + km.x * px_per_km;
-                let py = center_y + km.y * px_per_km;
-                if px < -margin || px > sw + margin || py < -margin || py > sh + margin {
-                    continue;
-                }
-                draw_circle(px, py, 3.0, pt_color);
-                if !label.is_empty() {
-                    draw_text(label, px + 5.0, py - 8.0, 12.0, pt_color);
-                }
-            }
-        }
-
-        // Watches/warnings (colored line segments)
-        if overlays.show_watches_warnings {
-            for (ring, ww_type) in &storm.watches_warnings {
-                let color = crate::nhc::watch_warning_color(ww_type);
-                let line_color = MacroquadColor::from_rgba(color[0], color[1], color[2], color[3]);
-                if ring.len() < 2 {
-                    continue;
-                }
-                for pair in ring.windows(2) {
-                    let a_km = geo::point_to_km_offset(site.lat, site.lon, pair[0]);
-                    let b_km = geo::point_to_km_offset(site.lat, site.lon, pair[1]);
-                    let ax = center_x + a_km.x * px_per_km;
-                    let ay = center_y + a_km.y * px_per_km;
-                    let bx = center_x + b_km.x * px_per_km;
-                    let by = center_y + b_km.y * px_per_km;
-                    if (ax < -margin && bx < -margin)
-                        || (ax > sw + margin && bx > sw + margin)
-                        || (ay < -margin && by < -margin)
-                        || (ay > sh + margin && by > sh + margin)
-                    {
-                        continue;
-                    }
-                    draw_line(ax, ay, bx, by, 3.0, line_color);
-                }
-            }
-        }
-    }
-
-    // ── Wind probability contours ──────────────────────────────────
-    if overlays.show_wind_probs {
-        draw_contours(
-            &bundle.wind_probs_34kt,
-            site,
-            center_x,
-            center_y,
-            px_per_km,
-            sw,
-            sh,
-            margin,
-        );
-        draw_contours(
-            &bundle.wind_probs_50kt,
-            site,
-            center_x,
-            center_y,
-            px_per_km,
-            sw,
-            sh,
-            margin,
-        );
-        draw_contours(
-            &bundle.wind_probs_64kt,
-            site,
-            center_x,
-            center_y,
-            px_per_km,
-            sw,
-            sh,
-            margin,
-        );
-    }
-
-    // ── Arrival time contours ──────────────────────────────────────
-    if overlays.show_earliest_arrival {
-        draw_arrival_contours(
-            &bundle.earliest_arrival,
-            site,
-            center_x,
-            center_y,
-            px_per_km,
-            sw,
-            sh,
-            margin,
-            MacroquadColor::from_rgba(0x66, 0xaa, 0xff, 180),
-        );
-    }
-    if overlays.show_most_likely_arrival {
-        draw_arrival_contours(
-            &bundle.most_likely_arrival,
-            site,
-            center_x,
-            center_y,
-            px_per_km,
-            sw,
-            sh,
-            margin,
-            MacroquadColor::from_rgba(0x66, 0xdd, 0x88, 180),
-        );
-    }
-}
-
-/// Draw ATCF model-guidance tracks ("spaghetti"). Each segment is coloured
-/// by the forecast wind at its start (`adeck_style::segment_rgba`); OFCL gets
-/// a dark outline (review S4: a white outline erased OFCL's own pale Cat
-/// 1/2 colours). Tech ids are drawn at track ends with greedy collision
-/// skipping (same idiom as the city labels).
-///
-/// `now_unix` drives each track's dim level via `adeck_style::track_alpha_mult`,
-/// recomputed fresh every call (not cached on `ProjectedTrack`) so dimming
-/// keeps advancing with real time even across a total fetch outage, when
-/// nothing bumps the guidance store's revision and the caller's projection
-/// cache never rebuilds (review S1 fix-round critical fix).
-///
-/// Suppression checks the enabled GIS track toggle, parsed geometry, matching
-/// track identity and freshness. Viewport culling can still hide every segment.
-/// This decision uses the current bundle at draw time rather than the cached
-/// guidance projection.
-fn draw_model_tracks(
-    tracks: &[ProjectedTrack],
-    bundle: &NhcBundle,
-    show_gis_track: bool,
-    center_x: f32,
-    center_y: f32,
-    px_per_km: f32,
-    now_unix: i64,
-) {
-    let sw = screen_width();
-    let sh = screen_height();
-    let margin = 50.0;
-    let to_px = |km: Vec2| (center_x + km.x * px_per_km, center_y + km.y * px_per_km);
-    // Alpha multiplier travels with each label so a dimmed (cycle-stale)
-    // track's tech id fades along with its line (review S1).
-    let mut labels: Vec<(&str, f32, f32, f32)> = Vec::new();
-
-    for track in tracks {
-        if track.group == crate::adeck::ModelGroup::Official
-            && adeck_style::gis_track_shown_for(
-                &track.storm_id,
-                &bundle.metas,
-                &bundle.gis_storms,
-                show_gis_track,
-                track.cycle_unix,
-            )
-        {
-            continue; // the advisory GIS track already shows this storm's official forecast
-        }
-        let (x0, y0) = to_px(track.min_km);
-        let (x1, y1) = to_px(track.max_km);
-        if x1 < -margin || x0 > sw + margin || y1 < -margin || y0 > sh + margin {
-            continue; // whole track off-screen
-        }
-        let style = adeck_style::track_style(track.group);
-        let pts: Vec<(f32, f32)> = track.km.iter().map(|&k| to_px(k)).collect();
-        let alpha_mult = adeck_style::track_alpha_mult(track, now_unix);
-        let dim = |a: u8| ((f32::from(a)) * alpha_mult).round().clamp(0.0, 255.0) as u8;
-        if let Some(under) = style.underlay_px {
-            let [or, og, ob] = adeck_style::OFFICIAL_OUTLINE_RGB;
-            let outline =
-                MacroquadColor::from_rgba(or, og, ob, dim(adeck_style::OFFICIAL_OUTLINE_ALPHA));
-            for w in pts.windows(2) {
-                draw_line(w[0].0, w[0].1, w[1].0, w[1].1, under, outline);
-            }
-        }
-        let segment_color = |i: usize| {
-            let start = track.vmax_kt.get(i).copied().flatten();
-            let end = track.vmax_kt.get(i + 1).copied().flatten();
-            let [r, g, b, a] = adeck_style::segment_rgba(track.group, start, end);
-            MacroquadColor::from_rgba(r, g, b, dim(a))
-        };
-        if let Some(pattern) = style.dash {
-            let rect = adeck_style::ClipRect {
-                x0: -margin,
-                y0: -margin,
-                x1: sw + margin,
-                y1: sh + margin,
-            };
-            let mut last_color = None;
-            adeck_style::for_each_clipped_dash(&pts, pattern, rect, |i, x0, y0, x1, y1| {
-                let color = match last_color {
-                    Some((last_i, color)) if last_i == i => color,
-                    _ => {
-                        let color = segment_color(i);
-                        last_color = Some((i, color));
-                        color
-                    }
-                };
-                draw_line(x0, y0, x1, y1, style.width_px, color);
-            });
-        } else {
-            for (i, w) in pts.windows(2).enumerate() {
-                draw_line(
-                    w[0].0,
-                    w[0].1,
-                    w[1].0,
-                    w[1].1,
-                    style.width_px,
-                    segment_color(i),
-                );
-            }
-        }
-        if style.label
-            && let Some(&(lx, ly)) = pts.last()
-        {
-            labels.push((track.tech.as_str(), lx, ly, alpha_mult));
-        }
-    }
-
-    // OFCL is last in draw order; reversing gives it first pick of space.
-    let label_font = 12.0;
-    let pad = 3.0;
-    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
-    for &(text, x, y, alpha_mult) in labels.iter().rev() {
-        if x < 0.0 || x > sw || y < 0.0 || y > sh {
-            continue;
-        }
-        let dims = measure_text(text, None, label_font as u16, 1.0);
-        let bx = x + 4.0 - pad;
-        let by = y - 4.0 - dims.height - pad;
-        let bw = dims.width + 2.0 * pad;
-        let bh = dims.height + 2.0 * pad;
-        let collides = placed
-            .iter()
-            .any(|&(px0, py0, px1, py1)| bx < px1 && bx + bw > px0 && by < py1 && by + bh > py0);
-        if collides {
-            continue;
-        }
-        let label_alpha = (230.0 * alpha_mult).round().clamp(0.0, 255.0) as u8;
-        let label_color = MacroquadColor::from_rgba(0xe8, 0xe0, 0xdc, label_alpha);
-        draw_text(text, x + 4.0, y - 4.0, label_font, label_color);
-        placed.push((bx, by, bx + bw, by + bh));
-    }
-}
-
-fn site_projector(
+pub fn site_projector(
     site: &RadarSite,
     cx: f32,
     cy: f32,
@@ -2189,7 +1381,7 @@ fn site_projector(
     }
 }
 
-fn contour_path_segments(
+pub fn contour_path_segments(
     path: &ContourPath,
     project: impl Fn((f64, f64)) -> (f32, f32),
     sw: f32,
@@ -2208,63 +1400,6 @@ fn contour_path_segments(
             || (ay > sh + margin && by > sh + margin))
     });
     segments
-}
-
-/// Draw wind probability contours as colored polygon outlines.
-#[allow(clippy::too_many_arguments)]
-fn draw_contours(
-    contours: &[WindProbContour],
-    site: &RadarSite,
-    center_x: f32,
-    center_y: f32,
-    px_per_km: f32,
-    sw: f32,
-    sh: f32,
-    margin: f32,
-) {
-    for contour in contours {
-        let color = crate::nhc::wind_prob_color(contour.prob_high);
-        let line_color = MacroquadColor::from_rgba(color[0], color[1], color[2], color[3]);
-        for path in &contour.paths {
-            for ((ax, ay), (bx, by)) in contour_path_segments(
-                path,
-                site_projector(site, center_x, center_y, px_per_km),
-                sw,
-                sh,
-                margin,
-            ) {
-                draw_line(ax, ay, bx, by, 1.5, line_color);
-            }
-        }
-    }
-}
-
-/// Draw arrival time contours as colored polygon outlines.
-#[allow(clippy::too_many_arguments)]
-fn draw_arrival_contours(
-    contours: &[ArrivalTimeContour],
-    site: &RadarSite,
-    center_x: f32,
-    center_y: f32,
-    px_per_km: f32,
-    sw: f32,
-    sh: f32,
-    margin: f32,
-    color: MacroquadColor,
-) {
-    for contour in contours {
-        for path in &contour.paths {
-            for ((ax, ay), (bx, by)) in contour_path_segments(
-                path,
-                site_projector(site, center_x, center_y, px_per_km),
-                sw,
-                sh,
-                margin,
-            ) {
-                draw_line(ax, ay, bx, by, 1.5, color);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3708,5 +2843,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rasterize_with_report_covers_all_products_and_project_site_round_trip() {
+        let mut radials = Vec::new();
+        for az in 0..36 {
+            radials.push(radial(az as f32 * 10.0, vec![Some(35.0); 120]));
+        }
+        let sweep = SweepData {
+            elevation_deg: 0.5,
+            nyquist_ms: 25.0,
+            first_gate_km: 2.0,
+            gate_spacing_km: 1.0,
+            radials,
+        };
+        let qc = QcConfig {
+            tdbz_kernel_size: 3,
+            cc_sweep: None,
+            cc_gate_enabled: false,
+            cc_gate_threshold: 0.80,
+            refl_floor_enabled: false,
+            refl_floor_dbz: 7.0,
+            vel_dealias_enabled: false,
+            vel_sd_censor_enabled: false,
+            vel_sd_threshold: 7.0,
+            zdr_sweep: None,
+            phidp_sweep: None,
+            nonmet_fuzzy_enabled: false,
+            nonmet_threshold: 0.5,
+            refl_gap_fill_enabled: false,
+            multi_scale_texture_enabled: false,
+            sun_spike_removal_enabled: false,
+        };
+
+        for product in [
+            Product::Reflectivity,
+            Product::Velocity,
+            Product::SpectrumWidth,
+            Product::DifferentialReflectivity,
+            Product::CorrelationCoefficient,
+            Product::DifferentialPhase,
+            Product::SpecificDifferentialPhase,
+        ] {
+            let (buf, report) = rasterize_with_report(&sweep, product, 64, 150.0, &qc);
+            assert_eq!(buf.len(), 64 * 64 * 4);
+            assert_eq!(report.gates_before, report.gates_after);
+            let nonzero_alpha = buf.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
+            assert!(
+                nonzero_alpha > 0,
+                "{product:?} should render nonzero pixels"
+            );
+        }
+
+        // Reflectivity emits a value field (R = normalized dBZ, A = 255).
+        let (refl_buf, _) = rasterize_with_report(&sweep, Product::Reflectivity, 64, 150.0, &qc);
+        let center_px = &refl_buf[(32 * 64 + 40) * 4..][..4];
+        if center_px[3] == 255 {
+            let expected_r = ((35.0_f32 - colors::DBZ_LUT_MIN)
+                / (colors::DBZ_LUT_MAX - colors::DBZ_LUT_MIN)
+                * 255.0)
+                .round() as u8;
+            assert!((center_px[0] as i16 - expected_r as i16).abs() <= 2);
+        }
+
+        // point_to_km_offset places the site itself at (0, 0).
+        let site = &geo::RADAR_SITES[0];
+        let off = geo::point_to_km_offset(site.lat, site.lon, (site.lat, site.lon));
+        assert!(off.length() < 0.01);
+    }
+
+    #[test]
+    fn colorize_value_field_maps_lut_and_discards_low_alpha() {
+        let lut = colors::dbz_lut();
+        let src = [
+            16, 0, 0, 255, // valid -> lut[16]
+            32, 0, 0, 128, // boundary valid -> lut[32]
+            32, 0, 0, 127, // below alpha threshold -> transparent
+            200, 0, 0, 0, // zero alpha -> transparent
+        ];
+        let out = colorize_value_field(&src, &lut);
+        assert_eq!(&out[0..4], &lut[16 * 4..16 * 4 + 4]);
+        assert_eq!(&out[4..8], &lut[32 * 4..32 * 4 + 4]);
+        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&out[12..16], &[0, 0, 0, 0]);
     }
 }

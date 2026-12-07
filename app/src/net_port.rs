@@ -1,4 +1,8 @@
-//! Shared transport for fixed-id HTTP requests.
+//! Shared transport for fixed-id HTTP requests backed by `reqwest` + `tokio`.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub enum NetPoll {
@@ -21,32 +25,75 @@ pub trait NetPort {
     fn cancel(&mut self, id: &str);
 }
 
-pub struct PlyNet;
-impl NetPort for PlyNet {
+enum Entry {
+    InFlight(tokio::task::JoinHandle<()>),
+    Done(Result<Vec<u8>, String>),
+}
+
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("reqwest client")
+});
+
+static REQUESTS: LazyLock<Mutex<HashMap<String, Entry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub struct HttpNet;
+
+impl NetPort for HttpNet {
     fn start_get(&mut self, id: &str, url: &str, headers: &[(&str, &str)]) {
-        ply_engine::prelude::net::get(id, url, |mut c| {
-            for &(name, value) in headers {
-                c = c.header(name, value);
+        let mut req = CLIENT.get(url);
+        for &(name, value) in headers {
+            req = req.header(name, value);
+        }
+        let id_owned = id.to_owned();
+        let id_key = id_owned.clone();
+        let handle = tokio::spawn(async move {
+            let result = match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        resp.bytes()
+                            .await
+                            .map(|b| b.to_vec())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Err(format!("HTTP {}", status.as_u16()))
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let mut map = REQUESTS.lock().expect("requests lock");
+            if map.contains_key(&id_owned) {
+                map.insert(id_owned, Entry::Done(result));
             }
-            c
         });
+        REQUESTS
+            .lock()
+            .expect("requests lock")
+            .insert(id_key, Entry::InFlight(handle));
     }
+
     fn poll(&mut self, id: &str) -> NetPoll {
-        match ply_engine::prelude::net::request(id) {
+        let map = REQUESTS.lock().expect("requests lock");
+        match map.get(id) {
             None => NetPoll::Missing,
-            Some(req) => match req.response() {
-                None => NetPoll::Pending,
-                Some(Ok(resp)) => NetPoll::Done(Ok(resp.bytes().to_vec())),
-                Some(Err(e)) => NetPoll::Done(Err(e)),
-            },
+            Some(Entry::InFlight(_)) => NetPoll::Pending,
+            Some(Entry::Done(res)) => NetPoll::Done(res.clone()),
         }
     }
+
     fn is_done(&mut self, id: &str) -> bool {
-        ply_engine::prelude::net::request(id).is_some_and(|req| req.response().is_some())
+        let map = REQUESTS.lock().expect("requests lock");
+        matches!(map.get(id), Some(Entry::Done(_)))
     }
+
     fn cancel(&mut self, id: &str) {
-        if let Some(req) = ply_engine::prelude::net::request(id) {
-            req.cancel();
+        let removed = REQUESTS.lock().expect("requests lock").remove(id);
+        if let Some(Entry::InFlight(handle)) = removed {
+            handle.abort();
         }
     }
 }
@@ -125,5 +172,13 @@ mod tests {
             net.headers[1],
             [("Accept".into(), "application/json".into())]
         );
+    }
+
+    #[test]
+    fn http_net_missing_and_cancel_are_safe() {
+        let mut net = HttpNet;
+        assert!(matches!(net.poll("nonexistent-id"), NetPoll::Missing));
+        assert!(!net.is_done("nonexistent-id"));
+        net.cancel("nonexistent-id");
     }
 }

@@ -13,7 +13,7 @@ use crate::nhc::{NhcBundle, NhcFetchState};
 use crate::settings::Settings;
 use crate::widgets::dropdown::DropdownState;
 use crate::widgets::toast::Toast;
-use ply_engine::prelude::{Material, Texture2D};
+use iced::widget::image::Handle as ImageHandle;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
@@ -58,16 +58,10 @@ pub struct AppState {
     pub pan_km: (f32, f32),
     /// Zoom factor (1.0 = default).
     pub zoom: f32,
-    /// Cached rasterised radar texture; rebuilt when `needs_reraster` is set.
-    /// For Reflectivity this holds a value field (R = dBZ, A = coverage) drawn
-    /// through `palette_material`; for other products it is a colorized RGBA.
-    pub radar_texture: Option<Texture2D>,
-    /// True when `radar_texture` is a value field needing the GPU palette shader.
-    pub radar_texture_is_value: bool,
-    /// GPU palette material + LUT for reflectivity, built lazily once the
-    /// graphics context exists.
-    pub palette_material: Option<Material>,
-    pub dbz_lut_tex: Option<Texture2D>,
+    /// Cached rasterised radar image; rebuilt when `needs_reraster` is set.
+    pub radar_image: Option<ImageHandle>,
+    /// Monotonically increasing counter bumped whenever `radar_image` changes.
+    pub radar_version: u64,
     /// Dirty flag — re-rasterise the sweep on the next frame.
     pub needs_reraster: bool,
     /// Melting-layer hint estimated from the latest scan's CC sweeps (see
@@ -175,8 +169,8 @@ pub struct AppState {
     pub nhc_selected_storm: usize,
     /// Storm selector dropdown state.
     pub nhc_storm_dropdown: DropdownState,
-    /// Decoded image textures keyed by "storm_id:product_title".
-    pub nhc_image_textures: HashMap<String, Texture2D>,
+    /// Decoded image handles keyed by "storm_id:product_title".
+    pub nhc_image_textures: HashMap<String, ImageHandle>,
     /// NHC overlay toggle state.
     pub nhc_overlays: crate::scope::NhcOverlayState,
     /// Currently displayed NHC product modal.
@@ -214,8 +208,6 @@ pub struct AppState {
     pub pulse_time: f64,
     /// Radar sweep line angle in degrees (optional visual flourish).
     pub sweep_angle: f32,
-    /// Previous-frame hovered element IDs (for hover-glow styling).
-    pub hovered_ids: Vec<ply_engine::prelude::Id>,
 
     // ── Double-click radar site selection ─────────────────────────
     /// Wall-clock time of the last single mouse click (for double-click).
@@ -260,4 +252,100 @@ pub struct AppState {
     pub fc_geo_hits: Vec<GeoHit>,
     /// Whether a geocode search is in flight.
     pub fc_geo_fired: bool,
+}
+
+impl AppState {
+    /// Construct a minimal `AppState` backed by an explicit cache directory for
+    /// unit and integration tests.
+    #[doc(hidden)]
+    pub fn for_test(
+        dir: std::path::PathBuf,
+    ) -> (Self, mpsc::Receiver<String>, mpsc::Sender<WorkerMessage>) {
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let (site_tx, site_rx) = mpsc::channel();
+        let state = Self {
+            site_index: 0,
+            product: Product::Reflectivity,
+            pan_km: (0.0, 0.0),
+            zoom: 1.0,
+            radar_image: None,
+            radar_version: 0,
+            needs_reraster: false,
+            melting_layer_hint: None,
+            qc_report: crate::scope::QcReport::default(),
+            cache: Cache::with_dir(dir),
+            pending_load: None,
+            pending_site_load: None,
+            demo: None,
+            pending_demo: None,
+            scan: None,
+            tilt_index: 0,
+            status_text: String::new(),
+            worker_rx,
+            site_tx,
+            site_dropdown: DropdownState::default(),
+            tilt_dropdown: DropdownState::default(),
+            borders: Vec::new(),
+            borders_loaded: false,
+            borders_fetch_fired: false,
+            alerts: Vec::new(),
+            alerts_loaded: false,
+            alerts_fetch_fired: false,
+            last_alert_poll: 0.0,
+            radar_panel_open: true,
+            radar_anim_start: 0.0,
+            show_radar_data: true,
+            show_nhc_data: true,
+            show_borders: true,
+            show_watches: true,
+            show_warnings: true,
+            user_location: None,
+            show_location: false,
+            location_resolver: crate::location::LocationResolver::new(),
+            location_input_focused: false,
+            location_error_shown: false,
+            center_pending: false,
+            fullscreen: false,
+            nhc_bundle: None,
+            nhc_fetch: NhcFetchState::default(),
+            nhc_fetch_fired: false,
+            nhc_last_poll: 0.0,
+            nhc_show_panel: false,
+            nhc_selected_storm: 0,
+            nhc_storm_dropdown: DropdownState::default(),
+            nhc_image_textures: HashMap::new(),
+            nhc_overlays: crate::scope::NhcOverlayState::default(),
+            nhc_modal: NhcModal::None,
+            nhc_modal_scroll: 0.0,
+            alert_modal: None,
+            alert_modal_scroll: 0.0,
+            adeck_fetch: crate::adeck_fetch::AdeckFetcher::new(),
+            model_guidance: crate::adeck::GuidanceStore::default(),
+            model_projection: None,
+            last_mouse_pos: None,
+            start_time: 0.0,
+            nhc_anim_start: 0.0,
+            nhc_anim_from: 0.0,
+            pulse_time: 0.0,
+            sweep_angle: 0.0,
+            last_click_time: 0.0,
+            last_click_pos: (0.0, 0.0),
+            settings: Settings::default(),
+            pending_settings_load: None,
+            show_settings_panel: false,
+            show_shortcuts: false,
+            toast: None,
+            view_mode: ViewMode::Radar,
+            forecast: None,
+            forecast_coords: None,
+            forecast_fetch_fired: false,
+            forecast_error: None,
+            forecast_place: String::new(),
+            fc_search_text: String::new(),
+            fc_search_focused: false,
+            fc_geo_hits: Vec::new(),
+            fc_geo_fired: false,
+        };
+        (state, site_rx, worker_tx)
+    }
 }

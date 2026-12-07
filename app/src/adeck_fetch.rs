@@ -108,7 +108,7 @@ fn is_not_found(error: &str) -> bool {
     error == "http status: 404"
 }
 
-pub use crate::net_port::{NetPoll, NetPort, PlyNet};
+pub use crate::net_port::{HttpNet, NetPoll, NetPort};
 
 /// Monotonic time source for every timing decision this scheduler makes
 /// (review S6): the attempt deadline, backoff/`next_due` scheduling, and the

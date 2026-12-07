@@ -6,10 +6,10 @@
 //! is called once, then `net::request("borders")` is polled each frame until
 //! a response arrives.
 
+use crate::cache::Storage;
 use crate::geo;
-use crate::net_port::{NetPoll, NetPort, PlyNet};
+use crate::net_port::{HttpNet, NetPoll, NetPort};
 use anyhow::{Result, anyhow};
-use ply_engine::prelude::Storage;
 use serde_json::Value;
 
 /// One boundary line: a sequence of (lat, lon) vertices in degrees.
@@ -36,7 +36,7 @@ const STORAGE_KEY: &str = "state_borders_v8";
 /// request cancels any cached entry with the same ID and starts a fresh one,
 /// so callers gate it with their own `fired` flag.
 pub fn fire_fetch_all() {
-    fire_fetch_all_with(&mut PlyNet);
+    fire_fetch_all_with(&mut HttpNet);
 }
 
 pub fn fire_fetch_all_with(net: &mut impl NetPort) {
@@ -49,40 +49,22 @@ pub fn fire_fetch_all_with(net: &mut impl NetPort) {
 /// parse and merge the results. Returns `Some(rings)` when all three are
 /// done, or `None` if any are still pending.
 pub fn poll_and_merge() -> Option<Result<Vec<Ring>>> {
-    use ply_engine::prelude::net;
-
-    let states_resp = net::request(NET_ID_STATES)?.response()?;
-    let coast_resp = net::request(NET_ID_COAST)?.response()?;
-    let country_resp = net::request(NET_ID_COUNTRY)?.response()?;
-
-    // All three have completed (response() returned Some).
-    let states_resp = match states_resp {
-        Ok(r) => r,
-        Err(e) => return Some(Err(anyhow!("fetching states: {e}"))),
+    let (states, coast, country) = match poll_raw()? {
+        Ok(bodies) => bodies,
+        Err(e) => return Some(Err(e)),
     };
-    let coast_resp = match coast_resp {
-        Ok(r) => r,
-        Err(e) => return Some(Err(anyhow!("fetching coastlines: {e}"))),
-    };
-    let country_resp = match country_resp {
-        Ok(r) => r,
-        Err(e) => return Some(Err(anyhow!("fetching country lines: {e}"))),
-    };
-
-    let result = (|| {
-        let mut rings = parse_state_lines(states_resp.text())?;
-        rings.extend(parse_coastlines(coast_resp.text())?);
-        rings.extend(parse_country_lines(country_resp.text())?);
+    Some((|| {
+        let mut rings = parse_state_lines(&states)?;
+        rings.extend(parse_coastlines(&coast)?);
+        rings.extend(parse_country_lines(&country)?);
         Ok(rings)
-    })();
-
-    Some(result)
+    })())
 }
 
 /// Poll all border responses and return their owned bodies without parsing.
 /// Copying the response is short; JSON parsing belongs on the parse worker.
 pub fn poll_raw() -> Option<Result<(String, String, String)>> {
-    poll_raw_with(&mut PlyNet)
+    poll_raw_with(&mut HttpNet)
 }
 
 pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<(String, String, String)>> {

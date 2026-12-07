@@ -7,7 +7,7 @@
 
 use crate::borders::Ring;
 use crate::geo::{self, RadarSite};
-use crate::net_port::{NetPoll, NetPort, PlyNet};
+use crate::net_port::{HttpNet, NetPoll, NetPort};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,7 +43,7 @@ pub struct Alert {
 /// cached entry with the same ID and starts a fresh request, so callers gate
 /// it with their own `fired` flag.
 pub fn fire_fetch() {
-    fire_fetch_with(&mut PlyNet);
+    fire_fetch_with(&mut HttpNet);
 }
 
 pub fn fire_fetch_with(net: &mut impl NetPort) {
@@ -60,20 +60,12 @@ pub fn fire_fetch_with(net: &mut impl NetPort) {
 /// Poll for the alerts response. Returns `Some(Ok(alerts))` when done,
 /// `Some(Err(e))` on error, or `None` if still pending.
 pub fn poll_response() -> Option<Result<Vec<Alert>>> {
-    use ply_engine::prelude::net;
-
-    let resp = net::request(NET_ID)?.response()?;
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => return Some(Err(anyhow!("fetching NWS alerts: {e}"))),
-    };
-
-    Some(parse_alerts(resp.text()))
+    Some(poll_raw()?.and_then(|body| parse_alerts(&body)))
 }
 
 /// Poll the response and copy its body without parsing it on the UI thread.
 pub fn poll_raw() -> Option<Result<String>> {
-    poll_raw_with(&mut PlyNet)
+    poll_raw_with(&mut HttpNet)
 }
 
 pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<String>> {

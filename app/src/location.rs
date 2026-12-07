@@ -1,6 +1,7 @@
 //! User-location resolution: input parsing, IP/ZIP geolocation over Ply `net`,
 //! and a fallback-chain state machine (system → IP → manual).
 
+use crate::net_port::{HttpNet, NetPoll, NetPort};
 use serde_json::Value;
 
 const IP_NET_ID: &str = "loc-ip";
@@ -81,38 +82,62 @@ pub fn parse_zippopotam_json(body: &str) -> Option<Coords> {
     Some(Coords { lat, lon })
 }
 
-/// Fire the IP-geolocation request. Idempotent per net-id.
+/// Fire the IP-geolocation request.
 pub fn fire_ip() {
-    use ply_engine::prelude::net;
-    net::get(IP_NET_ID, IP_URL, |c| c.header("User-Agent", USER_AGENT));
+    fire_ip_with(&mut HttpNet);
+}
+
+pub fn fire_ip_with(net: &mut impl NetPort) {
+    net.get(IP_NET_ID, IP_URL, &[("User-Agent", USER_AGENT)]);
 }
 
 /// Poll the IP request. `None` = pending; `Some(Ok/Err)` = done.
 pub fn poll_ip() -> Option<Result<Coords, String>> {
-    use ply_engine::prelude::net;
-    let resp = net::request(IP_NET_ID)?.response()?;
-    match resp {
-        Ok(r) => {
-            Some(parse_ipapi_json(r.text()).ok_or_else(|| "no coords in IP response".to_string()))
+    poll_ip_with(&mut HttpNet)
+}
+
+pub fn poll_ip_with(net: &mut impl NetPort) -> Option<Result<Coords, String>> {
+    match net.poll(IP_NET_ID) {
+        NetPoll::Pending | NetPoll::Missing => None,
+        NetPoll::Done(Ok(body)) => {
+            let text =
+                String::from_utf8(body).map_err(|e| format!("invalid UTF-8 in IP response: {e}"));
+            Some(text.and_then(|s| {
+                parse_ipapi_json(&s).ok_or_else(|| "no coords in IP response".to_string())
+            }))
         }
-        Err(e) => Some(Err(format!("IP geolocation failed: {e}"))),
+        NetPoll::Done(Err(e)) => Some(Err(format!("IP geolocation failed: {e}"))),
     }
 }
 
-/// Fire a ZIP → coords lookup. Idempotent per net-id.
+/// Fire a ZIP → coords lookup.
 pub fn fire_zip(zip: &str) {
-    use ply_engine::prelude::net;
+    fire_zip_with(zip, &mut HttpNet);
+}
+
+pub fn fire_zip_with(zip: &str, net: &mut impl NetPort) {
     let url = format!("https://api.zippopotam.us/us/{zip}");
-    net::get(ZIP_NET_ID, &url, |c| c.header("User-Agent", USER_AGENT));
+    net.get(ZIP_NET_ID, &url, &[("User-Agent", USER_AGENT)]);
 }
 
 /// Poll the ZIP request. `None` = pending; `Some(Ok/Err)` = done.
 pub fn poll_zip() -> Option<Result<Coords, String>> {
-    use ply_engine::prelude::net;
-    let resp = net::request(ZIP_NET_ID)?.response()?;
-    match resp {
-        Ok(r) => Some(parse_zippopotam_json(r.text()).ok_or_else(|| "ZIP not found".to_string())),
-        Err(e) => Some(Err(format!("ZIP lookup failed: {e}"))),
+    poll_zip_with(&mut HttpNet)
+}
+
+pub fn poll_zip_with(net: &mut impl NetPort) -> Option<Result<Coords, String>> {
+    match net.poll(ZIP_NET_ID) {
+        NetPoll::Pending | NetPoll::Missing => None,
+        NetPoll::Done(Ok(body)) => {
+            let text =
+                String::from_utf8(body).map_err(|e| format!("invalid UTF-8 in ZIP response: {e}"));
+            Some(
+                text.and_then(|s| {
+                    parse_zippopotam_json(&s).ok_or_else(|| "ZIP not found".to_string())
+                }),
+            )
+        }
+        NetPoll::Done(Err(e)) => Some(Err(format!("ZIP lookup failed: {e}"))),
     }
 }
 
@@ -160,6 +185,10 @@ impl LocationResolver {
     /// Begin resolution. Manual coords resolve instantly; ZIP fires a lookup;
     /// empty/other input runs the system → IP auto chain.
     pub fn detect(&mut self, input: &str, now: f64) -> Option<Coords> {
+        self.detect_with(input, now, &mut HttpNet)
+    }
+
+    pub fn detect_with(&mut self, input: &str, now: f64, net: &mut impl NetPort) -> Option<Coords> {
         match parse_location_input(input) {
             LocationInput::Coords(c) => {
                 self.phase = Phase::Idle;
@@ -167,7 +196,7 @@ impl LocationResolver {
                 Some(c)
             }
             LocationInput::Zip(zip) => {
-                fire_zip(&zip);
+                fire_zip_with(&zip, net);
                 self.phase = Phase::ZipWait;
                 self.status = LocationStatus::Detecting;
                 None
@@ -192,6 +221,10 @@ impl LocationResolver {
     /// Advance the state machine. Returns `Some(coords)` on the frame a fix
     /// is newly resolved (system/IP/ZIP); updates `status` regardless.
     pub fn poll(&mut self, now: f64) -> Option<Coords> {
+        self.poll_with(now, &mut HttpNet)
+    }
+
+    pub fn poll_with(&mut self, now: f64, net: &mut impl NetPort) -> Option<Coords> {
         match &mut self.phase {
             Phase::Idle => None,
             Phase::SystemWait { start, locator } => {
@@ -204,13 +237,13 @@ impl LocationResolver {
                     SystemFix::Pending if now - *start < SYSTEM_TIMEOUT_SECS => None,
                     _ => {
                         // Unavailable or timed out → fall back to IP.
-                        fire_ip();
+                        fire_ip_with(net);
                         self.phase = Phase::IpWait;
                         None
                     }
                 }
             }
-            Phase::IpWait => match poll_ip() {
+            Phase::IpWait => match poll_ip_with(net) {
                 None => None,
                 Some(Ok(c)) => {
                     self.phase = Phase::Idle;
@@ -223,7 +256,7 @@ impl LocationResolver {
                     None
                 }
             },
-            Phase::ZipWait => match poll_zip() {
+            Phase::ZipWait => match poll_zip_with(net) {
                 None => None,
                 Some(Ok(c)) => {
                     self.phase = Phase::Idle;
@@ -330,5 +363,56 @@ mod tests {
         let mut r = LocationResolver::new();
         assert_eq!(r.detect("banana", 0.0), None);
         assert_eq!(*r.status(), LocationStatus::Invalid);
+    }
+
+    #[test]
+    fn zip_lookup_resolves_and_handles_not_found() {
+        use crate::net_port::FakeNet;
+        let mut r = LocationResolver::new();
+        let mut net = FakeNet::default();
+        assert_eq!(r.detect_with("30301", 0.0, &mut net), None);
+        assert_eq!(*r.status(), LocationStatus::Detecting);
+        assert_eq!(r.poll_with(0.1, &mut net), None);
+
+        let body = br#"{"places":[{"latitude":"33.7490","longitude":"-84.3880"}]}"#;
+        net.respond(ZIP_NET_ID, NetPoll::Done(Ok(body.to_vec())));
+        let got = r.poll_with(0.2, &mut net).unwrap();
+        assert_eq!(
+            got,
+            Coords {
+                lat: 33.7490,
+                lon: -84.3880
+            }
+        );
+        assert_eq!(*r.status(), LocationStatus::Resolved(got, Source::Manual));
+
+        // Missing/error ZIP transitions to NotFound.
+        assert_eq!(r.detect_with("00000", 1.0, &mut net), None);
+        net.respond(ZIP_NET_ID, NetPoll::Done(Err("404".into())));
+        assert_eq!(r.poll_with(1.1, &mut net), None);
+        assert_eq!(*r.status(), LocationStatus::NotFound);
+    }
+
+    #[test]
+    fn auto_detect_falls_back_to_ip_and_handles_offline() {
+        use crate::net_port::FakeNet;
+        let mut r = LocationResolver::new();
+        let mut net = FakeNet::default();
+        assert_eq!(r.detect_with("", 0.0, &mut net), None);
+        assert_eq!(*r.status(), LocationStatus::Detecting);
+
+        // Advance past SYSTEM_TIMEOUT_SECS so SystemWait falls back to IpWait.
+        assert_eq!(r.poll_with(SYSTEM_TIMEOUT_SECS + 1.0, &mut net), None);
+        let body = br#"{"latitude":32.8407,"longitude":-83.6324}"#;
+        net.respond(IP_NET_ID, NetPoll::Done(Ok(body.to_vec())));
+        let got = r.poll_with(SYSTEM_TIMEOUT_SECS + 1.1, &mut net).unwrap();
+        assert_eq!(*r.status(), LocationStatus::Resolved(got, Source::Ip));
+
+        // IP failure transitions to Offline.
+        assert_eq!(r.detect_with("", 10.0, &mut net), None);
+        r.poll_with(10.0 + SYSTEM_TIMEOUT_SECS + 1.0, &mut net);
+        net.respond(IP_NET_ID, NetPoll::Done(Err("offline".into())));
+        assert_eq!(r.poll_with(16.5, &mut net), None);
+        assert_eq!(*r.status(), LocationStatus::Offline);
     }
 }

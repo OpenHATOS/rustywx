@@ -5,6 +5,7 @@
 //! request (`net::get` is idempotent per ID). Parsing is pure and unit-tested.
 
 use crate::location::Coords;
+use crate::net_port::{HttpNet, NetPoll, NetPort};
 use crate::widgets::nf;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -91,40 +92,64 @@ fn geo_url(query: &str) -> String {
     format!("{GEO_BASE}?name={q}&count=5&language=en&format=json")
 }
 
-/// Fire the forecast fetch for `c`. Idempotent per coords.
+/// Fire the forecast fetch for `c`.
 pub fn fire_forecast(c: Coords) {
-    use ply_engine::prelude::net;
-    net::get(&forecast_net_id(c), &forecast_url(c), |cfg| {
-        cfg.header("User-Agent", USER_AGENT)
-    });
+    fire_forecast_with(c, &mut HttpNet);
+}
+
+pub fn fire_forecast_with(c: Coords, net: &mut impl NetPort) {
+    net.get(
+        &forecast_net_id(c),
+        &forecast_url(c),
+        &[("User-Agent", USER_AGENT)],
+    );
 }
 
 /// Poll the forecast fetch for `c`. `Some(Ok)` when done, `Some(Err)` on error,
 /// `None` while pending. Note: `place` is left empty — the caller fills it.
 pub fn poll_forecast(c: Coords) -> Option<Result<Forecast>> {
-    use ply_engine::prelude::net;
-    let resp = net::request(&forecast_net_id(c))?.response()?;
-    match resp {
-        Ok(r) => Some(parse_forecast(r.text())),
-        Err(e) => Some(Err(anyhow!("fetching forecast: {e}"))),
+    poll_forecast_with(c, &mut HttpNet)
+}
+
+pub fn poll_forecast_with(c: Coords, net: &mut impl NetPort) -> Option<Result<Forecast>> {
+    match net.poll(&forecast_net_id(c)) {
+        NetPoll::Pending | NetPoll::Missing => None,
+        NetPoll::Done(Ok(body)) => Some(
+            String::from_utf8(body)
+                .map_err(|e| anyhow!("invalid UTF-8 in forecast response: {e}"))
+                .and_then(|text| parse_forecast(&text)),
+        ),
+        NetPoll::Done(Err(e)) => Some(Err(anyhow!("fetching forecast: {e}"))),
     }
 }
 
-/// Fire the geocode search for `query`. Idempotent per query.
+/// Fire the geocode search for `query`.
 pub fn fire_geo(query: &str) {
-    use ply_engine::prelude::net;
-    net::get(&geo_net_id(query), &geo_url(query), |cfg| {
-        cfg.header("User-Agent", USER_AGENT)
-    });
+    fire_geo_with(query, &mut HttpNet);
+}
+
+pub fn fire_geo_with(query: &str, net: &mut impl NetPort) {
+    net.get(
+        &geo_net_id(query),
+        &geo_url(query),
+        &[("User-Agent", USER_AGENT)],
+    );
 }
 
 /// Poll the geocode search for `query`.
 pub fn poll_geo(query: &str) -> Option<Result<Vec<GeoHit>>> {
-    use ply_engine::prelude::net;
-    let resp = net::request(&geo_net_id(query))?.response()?;
-    match resp {
-        Ok(r) => Some(parse_geo(r.text())),
-        Err(e) => Some(Err(anyhow!("geocoding: {e}"))),
+    poll_geo_with(query, &mut HttpNet)
+}
+
+pub fn poll_geo_with(query: &str, net: &mut impl NetPort) -> Option<Result<Vec<GeoHit>>> {
+    match net.poll(&geo_net_id(query)) {
+        NetPoll::Pending | NetPoll::Missing => None,
+        NetPoll::Done(Ok(body)) => Some(
+            String::from_utf8(body)
+                .map_err(|e| anyhow!("invalid UTF-8 in geocoding response: {e}"))
+                .and_then(|text| parse_geo(&text)),
+        ),
+        NetPoll::Done(Err(e)) => Some(Err(anyhow!("geocoding: {e}"))),
     }
 }
 
@@ -396,5 +421,48 @@ mod tests {
         assert_eq!(wmo_icon(65, true).1, "Heavy rain");
         assert_eq!(wmo_icon(71, true).1, "Snow");
         assert_eq!(wmo_icon(95, true).1, "Thunderstorm");
+    }
+
+    #[test]
+    fn forecast_fire_and_poll_round_trip_and_errors() {
+        use crate::net_port::FakeNet;
+        let coords = Coords {
+            lat: 33.749,
+            lon: -84.388,
+        };
+        let mut net = FakeNet::default();
+        assert!(poll_forecast_with(coords, &mut net).is_none());
+
+        fire_forecast_with(coords, &mut net);
+        assert!(poll_forecast_with(coords, &mut net).is_none());
+
+        let id = forecast_net_id(coords);
+        net.respond(&id, NetPoll::Done(Ok(FORECAST_FIXTURE.as_bytes().to_vec())));
+        let fc = poll_forecast_with(coords, &mut net).unwrap().unwrap();
+        assert_eq!(fc.current.temp, 72.4);
+
+        net.respond(&id, NetPoll::Done(Ok(vec![0xff, 0xfe])));
+        assert!(poll_forecast_with(coords, &mut net).unwrap().is_err());
+
+        net.respond(&id, NetPoll::Done(Err("timeout".into())));
+        assert!(poll_forecast_with(coords, &mut net).unwrap().is_err());
+    }
+
+    #[test]
+    fn geo_fire_and_poll_round_trip_and_errors() {
+        use crate::net_port::FakeNet;
+        let mut net = FakeNet::default();
+        assert!(poll_geo_with("Atlanta", &mut net).is_none());
+
+        fire_geo_with("Atlanta", &mut net);
+        assert!(poll_geo_with("Atlanta", &mut net).is_none());
+
+        let id = geo_net_id("Atlanta");
+        net.respond(&id, NetPoll::Done(Ok(GEO_FIXTURE.as_bytes().to_vec())));
+        let hits = poll_geo_with("Atlanta", &mut net).unwrap().unwrap();
+        assert_eq!(hits.len(), 2);
+
+        net.respond(&id, NetPoll::Done(Err("offline".into())));
+        assert!(poll_geo_with("Atlanta", &mut net).unwrap().is_err());
     }
 }
