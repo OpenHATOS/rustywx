@@ -163,9 +163,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e  # v3.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run gitleaks
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            detect --source /repo --config /repo/.gitleaks.toml --verbose --redact
 
   # ── Vulnerability scanning (trivy) ─────────────────────────
   trivy:
@@ -201,7 +207,7 @@ jobs:
         with:
           args: >-
             --no-progress --exclude 'localhost|127\.0\.0\.1|crates\.io|noaa\.gov'
-            --exclude 'https://github\.com/kerryhatcher/rustywx/compare/v[0-9.]+\.\.\.v[0-9.]+'
+            --exclude 'https://github\.com/(kerryhatcher|OpenHATOS)/rustywx/compare/v[0-9.]+\.\.\.v[0-9.]+'
             --exclude-path 'docs/research' --exclude-path 'docs/Volumetric'
             --exclude-path 'md_partB.md' --exclude-path 'fmh-11B-2005.md' .
         env:
