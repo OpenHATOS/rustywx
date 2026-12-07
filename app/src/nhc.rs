@@ -10,7 +10,7 @@
 //! All requests are polled each frame; the bundle is assembled when every
 //! pending request has completed.
 
-use crate::net_port::{NetPoll, NetPort, PlyNet};
+use crate::net_port::{HttpNet, NetPoll, NetPort};
 
 use crate::borders::Ring;
 use anyhow::{Result, anyhow};
@@ -1439,7 +1439,7 @@ impl NhcFetchState {
 
     /// Start a new fetch cycle (phase 1).  No-op if already fetching.
     pub fn start(&mut self) {
-        self.start_with(&mut PlyNet);
+        self.start_with(&mut HttpNet);
     }
 
     pub fn start_with(&mut self, net: &mut impl NetPort) {
@@ -1461,7 +1461,7 @@ impl NhcFetchState {
     /// for background parsing, a final bundle when complete, or `None` while
     /// network/background work is still in progress.
     pub fn poll(&mut self) -> Option<Result<NhcPoll>> {
-        self.poll_with(&mut PlyNet)
+        self.poll_with(&mut HttpNet)
     }
 
     pub fn poll_with(&mut self, net: &mut impl NetPort) -> Option<Result<NhcPoll>> {
@@ -1525,7 +1525,7 @@ impl NhcFetchState {
 
     /// Quietly abandon only cycles that depend on metadata parsing.
     pub fn abandon_cycle_quietly(&mut self) -> bool {
-        self.abandon_cycle_quietly_with(&mut PlyNet)
+        self.abandon_cycle_quietly_with(&mut HttpNet)
     }
 
     pub fn abandon_cycle_quietly_with(&mut self, net: &mut impl NetPort) -> bool {
@@ -1553,7 +1553,7 @@ impl NhcFetchState {
         gis_ww_val: Option<Value>,
     ) {
         self.accept_metadata_with(
-            &mut PlyNet,
+            &mut HttpNet,
             metas,
             gis_cone_val,
             gis_track_val,

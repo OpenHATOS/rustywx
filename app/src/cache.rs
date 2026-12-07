@@ -13,13 +13,97 @@
 //!   channel pattern for consistency since scan payloads can be 100 KB+.
 
 use crate::model::{RadialData, ScanData, SweepData};
-use ply_engine::prelude::Storage;
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// Wraps a Ply `Storage` handle for radar-scan persistence.
+/// File-backed key-value store replacing `ply_engine::prelude::Storage`.
+///
+/// Each key is stored as `<dir>/<sanitized_key>` using atomic temp-file writes
+/// on `tokio::task::spawn_blocking`.
+#[derive(Clone, Debug)]
+pub struct Storage {
+    dir: Arc<PathBuf>,
+}
+
+impl Storage {
+    pub async fn new(namespace: &str) -> Result<Self, String> {
+        let base = default_data_dir(namespace)
+            .ok_or_else(|| "could not determine local data directory".to_string())?;
+        let dir = Arc::new(base);
+        let dir_clone = Arc::clone(&dir);
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&*dir_clone))
+            .await
+            .map_err(|e| format!("storage init join error: {e}"))?
+            .map_err(|e| format!("creating storage dir: {e}"))?;
+        Ok(Self { dir })
+    }
+
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Self { dir: Arc::new(dir) }
+    }
+
+    fn key_path(&self, key: &str) -> PathBuf {
+        let sanitized: String = key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.dir.join(sanitized)
+    }
+
+    pub async fn save_bytes(&self, key: &str, data: &[u8]) -> Result<(), String> {
+        let path = self.key_path(key);
+        let dir = Arc::clone(&self.dir);
+        let payload = data.to_vec();
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&*dir).map_err(|e| format!("creating storage dir: {e}"))?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, &payload).map_err(|e| format!("writing temp file: {e}"))?;
+            std::fs::rename(&tmp, &path).map_err(|e| format!("renaming cache file: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("storage save join error: {e}"))?
+    }
+
+    pub async fn load_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let path = self.key_path(key);
+        tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading cache file: {e}")),
+        })
+        .await
+        .map_err(|e| format!("storage load join error: {e}"))?
+    }
+
+    pub async fn remove(&self, key: &str) -> Result<(), String> {
+        let path = self.key_path(key);
+        tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("removing cache file: {e}")),
+        })
+        .await
+        .map_err(|e| format!("storage remove join error: {e}"))?
+    }
+}
+
+fn default_data_dir(namespace: &str) -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", namespace)
+        .map(|dirs| dirs.data_local_dir().to_path_buf())
+}
+
+/// Wraps a `Storage` handle for radar-scan persistence.
 ///
 /// `Storage` is `Clone` — spawned tasks receive a cheap clone so they can
-/// `.await` without borrowing the game-loop copy.
+/// `.await` without borrowing the UI-loop copy.
 #[derive(Clone)]
 pub struct Cache {
     storage: Storage,
@@ -27,11 +111,16 @@ pub struct Cache {
 
 impl Cache {
     /// Open (or create) the `"rustywx"` storage namespace.
-    ///
-    /// Must be called inside an async context (the game loop is `async fn`).
     pub async fn new() -> Result<Self, String> {
         let storage = Storage::new("rustywx").await?;
         Ok(Cache { storage })
+    }
+
+    /// Construct a `Cache` backed by an explicit directory (used in tests).
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Cache {
+            storage: Storage::with_dir(dir),
+        }
     }
 
     /// Key used for a site's cached scan.
@@ -640,5 +729,58 @@ mod tests {
             restored.reflectivity[0].radials[0].gates,
             scan.reflectivity[0].radials[0].gates
         );
+    }
+
+    #[test]
+    fn storage_and_cache_round_trip_and_corrupt_self_heal() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "rustywx-cache-test-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let storage = super::Storage::with_dir(dir.clone());
+            assert_eq!(storage.load_bytes("missing").await.unwrap(), None);
+
+            storage.save_bytes("k1", b"hello").await.unwrap();
+            assert_eq!(
+                storage.load_bytes("k1").await.unwrap().as_deref(),
+                Some(&b"hello"[..])
+            );
+            storage.remove("k1").await.unwrap();
+            assert_eq!(storage.load_bytes("k1").await.unwrap(), None);
+
+            let cache = super::Cache::with_dir(dir.clone());
+            let scan = sample_scan();
+            cache.save_scan_compressed("KJGX", &scan);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let loaded = cache.load_scan_compressed("KJGX").await.unwrap();
+            assert!(loaded.is_some());
+
+            // Corrupt the scan key and verify self-healing returns None and removes it.
+            storage
+                .save_bytes("scan_rle_v2_KJGX", b"not-valid-rle")
+                .await
+                .unwrap();
+            assert!(cache.load_scan_compressed("KJGX").await.unwrap().is_none());
+            assert_eq!(storage.load_bytes("scan_rle_v2_KJGX").await.unwrap(), None);
+
+            // Site and settings persistence.
+            cache.save_site("KTLX");
+            let s = crate::settings::Settings {
+                default_site: "KTLX".into(),
+                ..Default::default()
+            };
+            cache.save_settings(&s);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(cache.load_site().await.unwrap().as_deref(), Some("KTLX"));
+            assert_eq!(cache.load_settings().await.unwrap(), Some(s));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

@@ -1,15 +1,11 @@
-//! Reusable Ply UI controls used by the radar application.
-
-use crate::forecast::Hour;
-use ply_engine::prelude::FontAsset;
+//! Reusable UI controls and icon font definitions for the radar application.
 
 /// Icon font for UI symbols (Nerd Fonts Symbols-only). Glyphs are Private-Use
 /// codepoints (`\u{f0…}`) — see the `nf` module for the ones in use. Inter has
 /// no symbol coverage, so every icon must render with this font.
-pub static SYMBOL_FONT: FontAsset = FontAsset::Bytes {
-    file_name: "SymbolsNerdFontMono-Regular.ttf",
-    data: include_bytes!("../../assets/fonts/SymbolsNerdFontMono-Regular.ttf"),
-};
+pub const SYMBOL_FONT: iced::Font = iced::Font::with_name("Symbols Nerd Font Mono");
+pub const INTER_FONT: iced::Font = iced::Font::with_name("Inter");
+pub const DYSLEXIC_FONT: iced::Font = iced::Font::with_name("OpenDyslexic Nerd Font");
 
 /// Nerd Font glyph codepoints used across the UI, named for grep-ability.
 pub mod nf {
@@ -20,8 +16,6 @@ pub mod nf {
     pub const HURRICANE: &str = "\u{f0898}"; // md-weather-hurricane
 
     // Weather glyphs (Material Design Icons — same set as HURRICANE).
-    // Verify rendering against the SYMBOL_FONT; the paired text label in
-    // `forecast::wmo_icon` carries meaning even if a glyph shows as tofu.
     pub const WX_SUNNY: &str = "\u{f0599}"; // md-weather-sunny
     pub const WX_NIGHT: &str = "\u{f0594}"; // md-weather-night
     pub const WX_PARTLY: &str = "\u{f0595}"; // md-weather-partly-cloudy
@@ -39,19 +33,6 @@ pub mod nf {
     pub const CHEVRON_RIGHT: &str = "\u{f054}"; // fa-chevron-right
     pub const EXPAND: &str = "\u{f065}"; // fa-expand (enter fullscreen)
     pub const COMPRESS: &str = "\u{f066}"; // fa-compress (exit fullscreen)
-}
-
-/// Payload for Ply's custom-draw hook (`Ply::show`'s `handle_custom_command`).
-/// Carries the data an element needs the app to render itself via macroquad.
-#[derive(Clone, Debug, Default)]
-pub enum ChartWidget {
-    /// Nothing custom to draw (the default for ordinary elements).
-    #[default]
-    None,
-    /// Hourly rain-chance line graph — the hours to plot.
-    RainChart(Vec<Hour>),
-    /// Spaghetti-models intensity graph: wind (kt) vs forecast hour per model.
-    IntensityChart(Vec<crate::adeck::IntensitySeries>),
 }
 
 pub mod collapsing;
