@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Static contract checks for the #41 read-only release inspection. They keep the
 # inspect workflow and scripts free of repository, release, and registry
-# mutation paths, and compare legacy files against an explicit base commit.
+# mutation paths, and compare the release config against an explicit base commit.
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root" || exit 2
@@ -20,7 +20,7 @@ t "live config keeps rust release-type, v-tags and the app package" \
   "$(rc jq -e '."release-type" == "rust" and ."include-v-in-tag" == true and ."include-component-in-tag" == false and .packages.app."package-name" == "rustywx"' "$live")"
 t "live config is not draft while the legacy upload path exists" "$(rc jq -e '(.draft // false) == false' "$live")"
 t "legacy release-please workflow still drives release-please" "$(rc grep -q 'googleapis/release-please-action@' "$legacy")"
-# The legacy workflow must be byte-identical to the base. The live config must
+# The live config must
 # match the base except for the one documented delta: the root Cargo.lock
 # extra-files entry (release-please's rust updater targets the nonexistent
 # app/Cargo.lock). Any other config change, or any other extra-files value, fails.
@@ -30,13 +30,12 @@ legacy_unchanged() {
   local base=${RELEASE_CONTRACT_BASE:-} ancestor
   [[ $base =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/null || return 1
   ancestor=$(git merge-base HEAD "$base" 2>/dev/null) || return 1
-  git diff --quiet "$ancestor" -- "$legacy" || return 1
   if git diff --quiet "$ancestor" -- "$live"; then return 0; fi
   [[ $(git show "$ancestor:$live" | jq -S -c "$strip_lock") == "$(jq -S -c "$strip_lock" "$live")" ]] || return 1
   [[ $(git show "$ancestor:$live" | jq -c '.packages.app["extra-files"] // null') == null ]] || return 1
   [[ $(jq -S -c '.packages.app["extra-files"]' "$live") == "$(jq -S -c . <<<"$lock_extra")" ]]
 }
-t "legacy workflow is byte-identical and live config differs only by the documented Cargo.lock extra-files" \
+t "live config differs only by the documented Cargo.lock extra-files" \
   "$(rc legacy_unchanged)"
 t "release-please manifest and Cargo version agree" \
   "$(rc test "$(jq -r .app .release-please-manifest.json)" = "$(awk -F '"' '/^version = / { print $2; exit }' app/Cargo.toml)")"

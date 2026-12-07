@@ -1,3 +1,5 @@
+> Packaging update: the release-please workflow now also uploads Debian, RPM and Flatpak assets. The read-only inspection manifests below still describe the original 10-asset rehearsal contract and do not validate those additional assets.
+
 # Read-only release inspection (issue #41)
 
 Status: **The inspection workflow and release scripts do not mutate the repository, releases, or registry.**

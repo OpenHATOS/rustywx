@@ -19,9 +19,9 @@ RELEASE_CONTRACT_BASE=$base scripts/test-release-contract.sh
 if RELEASE_CONTRACT_BASE=0000000000000000000000000000000000000000 scripts/test-release-contract.sh >/dev/null 2>&1; then
   echo 'invalid base unexpectedly passed' >&2; exit 1
 fi
-printf '\n# fixture modification\n' >> .github/workflows/release-please.yml
+sed -i 's@googleapis/release-please-action@@g' .github/workflows/release-please.yml
 if RELEASE_CONTRACT_BASE=$base scripts/test-release-contract.sh >/dev/null 2>&1; then
-  echo 'legacy modification unexpectedly passed' >&2; exit 1
+  echo 'missing release-please action unexpectedly passed' >&2; exit 1
 fi
 git checkout -q -- .github/workflows/release-please.yml
 
@@ -46,8 +46,8 @@ mutate 'extra-files jsonpath' '.packages.app["extra-files"][0].jsonpath = "$.pac
 mutate 'extra extra-files entry' '.packages.app["extra-files"] += [{"type":"json","path":"/x.json","jsonpath":"$.v"}]'
 mutate 'unrelated config key' '.["bump-minor-pre-major"] = true'
 cp "$tmp/cfg.good" "$cfg"
-printf '\n# fixture modification\n' >> .github/workflows/release-please.yml
+sed -i 's@googleapis/release-please-action@@g' .github/workflows/release-please.yml
 if RELEASE_CONTRACT_BASE=$fbase scripts/test-release-contract.sh >/dev/null 2>&1; then
-  echo 'legacy modification with lock delta unexpectedly passed' >&2; exit 1
+  echo 'missing release-please action with lock delta unexpectedly passed' >&2; exit 1
 fi
 echo 'checkout regression passed'
