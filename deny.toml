@@ -30,6 +30,10 @@ ignore = [
     # nexrad-decode, so it cannot be swapped out quickly. Migrating to jiff
     # or time is tracked separately; revisit when the nexrad crates move.
     "RUSTSEC-2026-0543",
+    # paste 1.0.15 is unmaintained; transitive via iced / wgpu / metal.
+    "RUSTSEC-2024-0436",
+    # rustybuzz 0.20.1 is unmaintained; transitive via iced -> resvg -> usvg.
+    "RUSTSEC-2026-0206",
 ]
 
 [licenses]
