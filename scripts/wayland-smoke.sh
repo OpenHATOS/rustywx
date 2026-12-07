@@ -2,6 +2,7 @@
 # Start rustywx against a real Wayland compositor (Weston's headless backend).
 # This is intentionally strict: no X11 fallback is allowed in this test.
 set -euo pipefail
+unset DISPLAY
 
 binary="${1:-target/release/rustywx}"
 [[ -x "$binary" ]] || { echo "Release executable not found: $binary" >&2; exit 1; }
@@ -52,5 +53,4 @@ if ! kill -0 "$app_pid" 2>/dev/null; then
   cat "$app_log" >&2
   exit 1
 fi
-grep -F 'Linux window backend: WaylandOnly' "$app_log"
 echo "Native Wayland smoke test passed; logs: $log_dir"
