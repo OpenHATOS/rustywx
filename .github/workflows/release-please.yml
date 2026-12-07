@@ -239,6 +239,35 @@ jobs:
             echo EOF
           } >> "$GITHUB_ENV"
 
+      - name: Build Linux distribution packages
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+          VERSION="${TAG_NAME#v}"
+          BINARY="target/${{ matrix.target }}/release/rustywx"
+          packaging/linux/build-packages.sh "$BINARY" "$VERSION" '${{ matrix.appimage_arch }}'
+          packaging/flatpak/build-flatpak.sh "$BINARY" "$VERSION" '${{ matrix.appimage_arch }}'
+          dpkg-deb --info "dist/linux/rustywx-$VERSION-${{ matrix.appimage_arch }}.deb"
+          rpm -qip "dist/linux/rustywx-$VERSION-${{ matrix.appimage_arch }}.rpm"
+          flatpak build-import-bundle build/flatpak-repo "dist/linux/rustywx-$VERSION-${{ matrix.appimage_arch }}.flatpak"
+
+      - name: Upload Linux distribution packages
+        if: runner.os == 'Linux'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
+          files: |
+            dist/linux/*.deb
+            dist/linux/*.rpm
+            dist/linux/*.flatpak
+
       - name: Package (unix)
         if: runner.os != 'Windows'
         shell: bash

@@ -11,6 +11,14 @@ keywords = ["weather", "radar", "nexrad", "meteorology", "gui"]
 categories = ["visualization", "gui", "science"]
 publish = true
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [dependencies]
 iced = { version = "0.14", features = ["wgpu", "canvas", "image", "tokio", "advanced", "svg"] }
 directories = "6"

@@ -1,0 +1,30 @@
+app-id: com.github.kerryhatcher.rustywx
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: rustywx
+rename-desktop-file: rustywx.desktop
+rename-icon: rustywx
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+modules:
+  - name: rustywx
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 rustywx /app/bin/rustywx
+      - install -Dm644 rustywx.desktop /app/share/applications/rustywx.desktop
+      - install -Dm644 rustywx.svg /app/share/icons/hicolor/scalable/apps/rustywx.svg
+      - install -Dm644 com.github.kerryhatcher.rustywx.metainfo.xml /app/share/metainfo/com.github.kerryhatcher.rustywx.metainfo.xml
+    sources:
+      - type: file
+        path: ../../build/flatpak-input/rustywx
+      - type: file
+        path: ../appimage/rustywx.desktop
+      - type: file
+        path: ../../app/assets/icon/rustywx.svg
+      - type: file
+        path: ../appimage/com.github.kerryhatcher.rustywx.metainfo.xml

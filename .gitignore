@@ -15,3 +15,9 @@ ply-spike/target/
 /.scannerwork
 /lcov.info
 /clippy-report.json
+
+# Local release packaging outputs
+/build/
+/dist/
+/.flatpak-builder/
+/.tools/
