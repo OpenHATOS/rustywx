@@ -3481,6 +3481,11 @@ async fn main() {
                                                         seen.push((a.event.as_str(), a.color));
                                                     }
                                                 }
+                                                seen.sort_unstable_by(|a, b| {
+                                                    alerts::severity_rank(b.0)
+                                                        .cmp(&alerts::severity_rank(a.0))
+                                                        .then_with(|| a.0.cmp(b.0))
+                                                });
                                                 let total = seen.len();
                                                 for &(event, color) in
                                                     seen.iter().take(ALERT_LEGEND_CAP)

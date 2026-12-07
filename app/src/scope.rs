@@ -1588,21 +1588,6 @@ pub fn draw_scope_to_texture(
         draw_melting_layer_ring(hint, center_x, center_y, px_per_km);
     }
 
-    // ── Alert overlays (Stage 4) ─────────────────────────────────
-    if let Some((alerts, show_watches, show_warnings)) = alerts
-        && (show_watches || show_warnings)
-    {
-        draw_alerts(
-            alerts,
-            show_watches,
-            show_warnings,
-            site,
-            center_x,
-            center_y,
-            px_per_km,
-        );
-    }
-
     // ── NHC overlays (Stage 5) + model tracks (spaghetti) ───────
     if let Some((bundle, overlays)) = nhc {
         // Models first so the official cone/track sit on top. Suppression
@@ -1620,6 +1605,23 @@ pub fn draw_scope_to_texture(
             );
         }
         draw_nhc_overlays(bundle, overlays, site, center_x, center_y, px_per_km);
+    }
+
+    // ── Alert overlays (Stage 4) ─────────────────────────────────
+    // Drawn above all meteorological layers (radar, borders, NHC) so
+    // warnings and watches are never buried under echoes or tracks.
+    if let Some((alerts, show_watches, show_warnings)) = alerts
+        && (show_watches || show_warnings)
+    {
+        draw_alerts(
+            alerts,
+            show_watches,
+            show_warnings,
+            site,
+            center_x,
+            center_y,
+            px_per_km,
+        );
     }
 
     // ── User location marker ─────────────────────────────────────
@@ -1682,8 +1684,42 @@ fn draw_melting_layer_ring(hint: &MeltingLayerHint, center_x: f32, center_y: f32
     );
 }
 
+/// Filter visible alerts by watch/warning toggles and sort by severity
+/// ascending so the highest-severity alerts (e.g. Tornado Warning) draw last
+/// and sit on top of lower-severity warnings and watches.
+fn order_alerts_for_draw<'a>(
+    alerts: &'a [Alert],
+    show_watches: bool,
+    show_warnings: bool,
+) -> Vec<&'a Alert> {
+    let mut visible: Vec<&'a Alert> = alerts
+        .iter()
+        .filter(|alert| {
+            if crate::alerts::is_watch(&alert.event) {
+                show_watches
+            } else {
+                show_warnings
+            }
+        })
+        .collect();
+    visible.sort_by_key(|alert| crate::alerts::severity_rank(&alert.event));
+    visible
+}
+
+/// Return `(casing_px, stroke_px)` for an alert polygon outline.
+/// Tornado Warnings/Emergencies get heavier casing and stroke so they stand
+/// out clearly over high-dBZ red reflectivity cores.
+fn alert_stroke_widths(event: &str) -> (f32, f32) {
+    if crate::alerts::severity_rank(event) >= 90 {
+        (6.0, 3.0)
+    } else {
+        (4.5, 2.0)
+    }
+}
+
 /// Draw active NWS warning/watch polygons across the full screen.
-/// Each alert gets its NWS color and a label near the polygon centroid.
+/// Each alert gets its NWS color with a dark outer casing and a backed label
+/// near the polygon centroid.
 fn draw_alerts(
     alerts: &[Alert],
     show_watches: bool,
@@ -1700,18 +1736,17 @@ fn draw_alerts(
     // ponytail: tuned by eye — below this px/km, zoomed-out labels are just
     // clutter; outlines still draw, labels reappear once you zoom back in.
     const MIN_PX_PER_KM_FOR_LABELS: f32 = 1.5;
+    // Tornado warnings/emergencies stay labeled even when zoomed out further.
+    const MIN_PX_PER_KM_FOR_TORNADO_LABELS: f32 = 0.4;
 
-    // ── Pass 1: draw every outline, no labels ────────────────────
-    for alert in alerts {
-        // Skip whichever category the user has toggled off.
-        if crate::alerts::is_watch(&alert.event) {
-            if !show_watches {
-                continue;
-            }
-        } else if !show_warnings {
-            continue;
-        }
+    let visible_alerts = order_alerts_for_draw(alerts, show_watches, show_warnings);
 
+    // ── Pass 1: draw every outline with dark casing, no labels ──
+    for alert in &visible_alerts {
+        let rank = crate::alerts::severity_rank(&alert.event);
+        let (casing_px, stroke_px) = alert_stroke_widths(&alert.event);
+        let casing_alpha = if rank >= 90 { 250 } else { 235 };
+        let casing_color = MacroquadColor::from_rgba(10, 13, 18, casing_alpha);
         let line_color =
             MacroquadColor::from_rgba(alert.color[0], alert.color[1], alert.color[2], 255);
 
@@ -1729,7 +1764,9 @@ fn draw_alerts(
                 })
                 .collect();
 
-            // Draw the polygon outline, culling fully off-screen segments
+            // Collect on-screen segments once so we can draw the full casing
+            // pass before the colored foreground pass without notching corners.
+            let mut segs: Vec<((f32, f32), (f32, f32))> = Vec::with_capacity(pts_px.len());
             for i in 0..pts_px.len() {
                 let (ax, ay) = pts_px[i];
                 let (bx, by) = pts_px[(i + 1) % pts_px.len()];
@@ -1741,23 +1778,27 @@ fn draw_alerts(
                 {
                     continue;
                 }
-                draw_line(ax, ay, bx, by, 2.0, line_color);
+                segs.push(((ax, ay), (bx, by)));
+            }
+
+            for &((ax, ay), (bx, by)) in &segs {
+                draw_line(ax, ay, bx, by, casing_px, casing_color);
+            }
+            for &((ax, ay), (bx, by)) in &segs {
+                draw_line(ax, ay, bx, by, stroke_px, line_color);
             }
         }
     }
 
-    // ── Pass 2: one label candidate per alert, collision-placed ──
-    if px_per_km < MIN_PX_PER_KM_FOR_LABELS {
+    // ── Pass 2: one label candidate per alert, severity-prioritized ──
+    if px_per_km < MIN_PX_PER_KM_FOR_TORNADO_LABELS {
         return; // zoomed too far out — outlines only.
     }
 
-    let mut candidates: Vec<(&str, f32, f32, [u8; 4])> = Vec::new();
-    for alert in alerts {
-        if crate::alerts::is_watch(&alert.event) {
-            if !show_watches {
-                continue;
-            }
-        } else if !show_warnings {
+    let mut candidates: Vec<(u8, &str, f32, f32, [u8; 4])> = Vec::new();
+    for alert in &visible_alerts {
+        let rank = crate::alerts::severity_rank(&alert.event);
+        if rank < 90 && px_per_km < MIN_PX_PER_KM_FOR_LABELS {
             continue;
         }
 
@@ -1789,30 +1830,43 @@ fn draw_alerts(
             } else {
                 &alert.event[..]
             };
-            candidates.push((label, cx, cy, alert.color));
+            candidates.push((rank, label, cx, cy, alert.color));
         }
     }
 
-    // Deterministic order for the collision pass.
-    candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
+    // Highest-severity alerts get first pick of label space, then deterministic
+    // position tie-break.
+    candidates.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.2.total_cmp(&b.2))
+            .then(a.3.total_cmp(&b.3))
+    });
 
     let label_margin = 6.0; // safe-zone padding around each label
     let label_font = 14.0;
+    let pad_x = 4.0;
+    let pad_y = 2.0;
+    let bg_color = MacroquadColor::from_rgba(10, 13, 18, 220);
     let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
-    for (label, cx, cy, color) in &candidates {
+    for &(_rank, label, cx, cy, color) in &candidates {
         let text_dims = measure_text(label, None, label_font as u16, 1.0);
-        let bw = text_dims.width + label_margin * 2.0;
-        let bh = text_dims.height + label_margin * 2.0;
-        let box_x = cx - label_margin;
-        let box_y = cy - label_margin;
+        let bg_x = cx - pad_x;
+        let bg_y = cy - text_dims.offset_y - pad_y;
+        let bg_w = text_dims.width + pad_x * 2.0;
+        let bg_h = text_dims.height + pad_y * 2.0;
+        let box_x = bg_x - label_margin;
+        let box_y = bg_y - label_margin;
+        let bw = bg_w + label_margin * 2.0;
+        let bh = bg_h + label_margin * 2.0;
         let collides = placed.iter().any(|&(px0, py0, px1, py1)| {
             box_x < px1 && box_x + bw > px0 && box_y < py1 && box_y + bh > py0
         });
         if collides {
             continue;
         }
+        draw_rectangle(bg_x, bg_y, bg_w, bg_h, bg_color);
         let label_color = MacroquadColor::from_rgba(color[0], color[1], color[2], 255);
-        draw_text(label, *cx, *cy, label_font, label_color);
+        draw_text(label, cx, cy, label_font, label_color);
         placed.push((box_x, box_y, box_x + bw, box_y + bh));
     }
 }
@@ -3708,5 +3762,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn make_test_alert(event: &str) -> Alert {
+        Alert {
+            event: event.to_string(),
+            headline: String::new(),
+            description: String::new(),
+            instruction: String::new(),
+            color: crate::alerts::alert_color(event),
+            rings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn order_alerts_for_draw_puts_tornado_warning_last_on_top() {
+        let alerts = vec![
+            make_test_alert("Tornado Warning"),
+            make_test_alert("Tornado Watch"),
+            make_test_alert("Severe Thunderstorm Warning"),
+        ];
+
+        let both = order_alerts_for_draw(&alerts, true, true);
+        let events: Vec<&str> = both.iter().map(|a| a.event.as_str()).collect();
+        assert_eq!(
+            events,
+            vec![
+                "Tornado Watch",
+                "Severe Thunderstorm Warning",
+                "Tornado Warning",
+            ]
+        );
+
+        let warnings_only = order_alerts_for_draw(&alerts, false, true);
+        let warning_events: Vec<&str> = warnings_only.iter().map(|a| a.event.as_str()).collect();
+        assert_eq!(
+            warning_events,
+            vec!["Severe Thunderstorm Warning", "Tornado Warning"]
+        );
+
+        let watches_only = order_alerts_for_draw(&alerts, true, false);
+        let watch_events: Vec<&str> = watches_only.iter().map(|a| a.event.as_str()).collect();
+        assert_eq!(watch_events, vec!["Tornado Watch"]);
+    }
+
+    #[test]
+    fn alert_stroke_widths_emphasizes_tornado_and_has_wider_casing() {
+        let (watch_casing, watch_stroke) = alert_stroke_widths("Tornado Watch");
+        let (svr_casing, svr_stroke) = alert_stroke_widths("Severe Thunderstorm Warning");
+        let (tor_casing, tor_stroke) = alert_stroke_widths("Tornado Warning");
+        let (tor_emg_casing, tor_emg_stroke) = alert_stroke_widths("Tornado Emergency");
+
+        assert!(watch_casing > watch_stroke);
+        assert!(svr_casing > svr_stroke);
+        assert!(tor_casing > tor_stroke);
+        assert!(tor_emg_casing > tor_emg_stroke);
+
+        assert!(tor_casing > svr_casing);
+        assert!(tor_stroke > svr_stroke);
+        assert_eq!((tor_casing, tor_stroke), (tor_emg_casing, tor_emg_stroke));
     }
 }
