@@ -129,7 +129,7 @@ Developing on rustywx? Run the tests from the repo:
 
 ```bash
 cargo test --locked                                  # unit tests, no network
-cargo test --locked --test network -- --ignored      # live end-to-end fetch/decode
+just test-live                                       # live end-to-end fetch/decode (opt-in, needs network)
 ```
 
 On launch, rustywx opens on your default site and begins polling. Switch

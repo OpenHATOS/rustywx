@@ -19,6 +19,13 @@ pkg-fmt = "tgz"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 
+[features]
+# Opt-in gate for integration tests that hit live remote endpoints
+# (NEXRAD AWS archive, Natural Earth GeoJSON). Tests gated by this
+# feature are also marked `#[ignore]` so `cargo test --all-features`
+# compiles them without making network calls in CI.
+live-network = []
+
 [dependencies]
 iced = { version = "0.14", features = ["wgpu", "canvas", "image", "tokio", "advanced", "svg"] }
 directories = "6"

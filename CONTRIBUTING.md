@@ -32,21 +32,27 @@ run `just msrv` with the baseline toolchain installed to test it locally.
 ## Testing
 
 ```
-cd app
-cargo test --locked                                         # unit tests — no network required
-cargo test --locked --test network -- --ignored             # live NEXRAD fetch/decode
-cargo test --locked --test borders_network -- --ignored     # live TIGERweb state-border fetch
+cargo test --locked --all-features                                                  # unit + offline integration tests — no network required
+cargo test --locked --features live-network --test network -- --ignored             # live NEXRAD fetch/decode
+cargo test --locked --features live-network --test borders_network -- --ignored     # live Natural Earth GeoJSON border fetch
+just test-live                                                                      # run both live-network tests
 ```
 
-The unit test suite (`src/*.rs`, inline `#[cfg(test)]` modules) covers
-geometry math, color banding, scan-model conversion, and rasterization, all
-using synthetic data built from `nexrad-model`'s public constructors — no
-network access needed, and they run in milliseconds.
+The unit test suite (`app/src/*.rs`, inline `#[cfg(test)]` modules) and the
+default tests in [`app/tests/network.rs`](app/tests/network.rs),
+[`app/tests/borders_network.rs`](app/tests/borders_network.rs), and
+[`app/tests/iced_ui.rs`](app/tests/iced_ui.rs) cover geometry math, color
+banding, scan-model conversion, rasterization, border parsing/caching, and
+headless UI behavior using synthetic/offline fixtures — no network access
+needed.
 
-[`tests/network.rs`](tests/network.rs) is `#[ignore]`d by default because it
-downloads and decodes a real volume from S3. Run it explicitly when you
-change anything in [`src/data.rs`](app/src/data.rs)'s fetch path, or after
-bumping the `nexrad-data`/`nexrad-model` dependency versions.
+The live-network tests in [`app/tests/network.rs`](app/tests/network.rs) and
+[`app/tests/borders_network.rs`](app/tests/borders_network.rs) are gated behind
+`--features live-network` and marked `#[ignore]` so `cargo test --all-features`
+compiles them without making network calls. Run them explicitly when you change
+anything in [`app/src/data.rs`](app/src/data.rs)'s fetch path,
+[`app/src/borders.rs`](app/src/borders.rs), or after bumping the
+`nexrad-data`/`nexrad-model` dependency versions.
 
 ## Linting and formatting
 
@@ -85,7 +91,7 @@ pixel buffer → scope::draw_scope (overlays: rings, spokes, cities, borders, le
 | [`src/scope.rs`](app/src/scope.rs) | Rasterizes one sweep into an RGBA `ColorImage` (inverse polar mapping — for each pixel, find its azimuth/range and look up the nearest radial/gate), and paints all overlays (rings, spokes, city markers, legend, timestamp). |
 | [`src/colors.rs`](app/src/colors.rs) | NWS-style stepped color tables for dBZ and velocity, plus the lookup functions the rasterizer calls per-gate. |
 | [`src/geo.rs`](app/src/geo.rs) | Great-circle range/bearing (haversine) and polar-to-screen-pixel projection. Also holds the KJGX coordinates and the city list. |
-| [`src/borders.rs`](app/src/borders.rs) | Loads US state boundary lines for the scope overlay: checks `~/.rustywx/state_borders.geojson`, fetching it from the Census TIGERweb REST API on first run if missing, then reports parsed rings to the UI over its own one-shot channel. |
+| [`src/borders.rs`](app/src/borders.rs) | Loads US state boundary lines for the scope overlay: reads the cached Natural Earth state-border GeoJSON from app storage, fetching it on first run if missing, then reports parsed rings to the UI over its own one-shot channel. |
 | [`src/main.rs`](app/src/main.rs) | Ply-engine entry + async game loop: drains worker messages, polls caches/overlays, draws the scope and UI each frame. |
 | [`src/state.rs`](app/src/state.rs) | `AppState`: selected product/tilt/site, overlay toggles, settings, animation state, and the `needs_reraster` flag. |
 | [`src/cities.rs`](app/src/cities.rs) | City markers for the scope overlay (loaded from bundled GeoJSON). |
@@ -170,8 +176,8 @@ Change `SITE` in `app/src/data.rs` and `KJGX_LAT`/`KJGX_LON` in `app/src/geo.rs`
   `fix:`, `docs:`, `style:`, `refactor:`, `chore:`) — see `git log` for the
   established pattern.
 - Run `cargo fmt`, `cargo clippy`, and `cargo test` before opening a PR.
-  If your change touches `src/data.rs`'s fetch/decode path, also run the
-  ignored network test.
+  If your change touches the fetch/decode path (`app/src/data.rs` or
+  `app/src/borders.rs`), also run `just test-live`.
 - Design history (the original architecture spec and the TDD implementation
   plan this project was built from) lives under
   [`docs/superpowers/`](docs/superpowers/) if you want background on why
