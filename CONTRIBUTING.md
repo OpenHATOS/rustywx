@@ -32,21 +32,27 @@ run `just msrv` with the baseline toolchain installed to test it locally.
 ## Testing
 
 ```
-cd app
-cargo test --locked                                         # unit tests — no network required
-cargo test --locked --test network -- --ignored             # live NEXRAD fetch/decode
-cargo test --locked --test borders_network -- --ignored     # live TIGERweb state-border fetch
+cargo test --locked --all-features                                                  # unit + offline integration tests — no network required
+cargo test --locked --features live-network --test network -- --ignored             # live NEXRAD fetch/decode
+cargo test --locked --features live-network --test borders_network -- --ignored     # live Natural Earth GeoJSON border fetch
+just test-live                                                                      # run both live-network tests
 ```
 
-The unit test suite (`src/*.rs`, inline `#[cfg(test)]` modules) covers
-geometry math, color banding, scan-model conversion, and rasterization, all
-using synthetic data built from `nexrad-model`'s public constructors — no
-network access needed, and they run in milliseconds.
+The unit test suite (`app/src/*.rs`, inline `#[cfg(test)]` modules) and the
+default tests in [`app/tests/network.rs`](app/tests/network.rs),
+[`app/tests/borders_network.rs`](app/tests/borders_network.rs), and
+[`app/tests/iced_ui.rs`](app/tests/iced_ui.rs) cover geometry math, color
+banding, scan-model conversion, rasterization, border parsing/caching, and
+headless UI behavior using synthetic/offline fixtures — no network access
+needed.
 
-[`tests/network.rs`](tests/network.rs) is `#[ignore]`d by default because it
-downloads and decodes a real volume from S3. Run it explicitly when you
-change anything in [`src/data.rs`](app/src/data.rs)'s fetch path, or after
-bumping the `nexrad-data`/`nexrad-model` dependency versions.
+The live-network tests in [`app/tests/network.rs`](app/tests/network.rs) and
+[`app/tests/borders_network.rs`](app/tests/borders_network.rs) are gated behind
+`--features live-network` and marked `#[ignore]` so `cargo test --all-features`
+compiles them without making network calls. Run them explicitly when you change
+anything in [`app/src/data.rs`](app/src/data.rs)'s fetch path,
+[`app/src/borders.rs`](app/src/borders.rs), or after bumping the
+`nexrad-data`/`nexrad-model` dependency versions.
 
 ## Linting and formatting
 

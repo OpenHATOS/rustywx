@@ -31,6 +31,9 @@ check:
 test:
     cargo test --locked --all-features
 
+test-live:
+    cargo test --locked --features live-network --test network --test borders_network -- --ignored
+
 test-doc:
     cargo test --locked --doc
 
