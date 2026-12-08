@@ -23,6 +23,14 @@ Required approving reviews are set to 0 while the project has a single
 maintainer, because GitHub does not let an author approve their own pull
 request. Raise it to 1 when a second maintainer joins.
 
+## Release pull requests
+
+Release Please opens its pull requests with the repository's default token.
+GitHub holds workflow runs triggered by such pull requests until a user with
+write access approves them, so the required checks do not start by themselves.
+Approve the pending workflow runs on the release pull request (or push an empty
+commit from a maintainer account) before merging it.
+
 ## Bypass policy
 
 Repository administrators can bypass the `Main` ruleset on a pull request for an
