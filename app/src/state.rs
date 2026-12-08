@@ -222,6 +222,8 @@ pub struct AppState {
     pub pending_settings_load: Option<oneshot::Receiver<Option<Settings>>>,
     /// Whether the settings panel modal is visible.
     pub show_settings_panel: bool,
+    /// Current keyboard-focused control inside the settings modal.
+    pub settings_focus: Option<crate::widgets::settings::SettingsFocus>,
     /// Whether the keyboard shortcuts overlay is visible.
     pub show_shortcuts: bool,
 
@@ -333,6 +335,7 @@ impl AppState {
             settings: Settings::default(),
             pending_settings_load: None,
             show_settings_panel: false,
+            settings_focus: None,
             show_shortcuts: false,
             toast: None,
             view_mode: ViewMode::Radar,

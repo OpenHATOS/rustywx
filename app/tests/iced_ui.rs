@@ -7,6 +7,7 @@ use rustywx::model::Product;
 use rustywx::state::{NhcModal, ViewMode};
 use rustywx::ui::app::RustyWxApp;
 use rustywx::ui::message::{LayerToggle, Message, SettingsMsg};
+use rustywx::widgets::settings::SettingsFocus;
 
 fn temp_app(name: &str) -> (RustyWxApp, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("rustywx-ui-test-{name}-{}", std::process::id()));
@@ -148,6 +149,151 @@ fn simulator_renders_radar_forecast_settings_and_shortcuts_and_handles_clicks() 
     let mut ui = simulator(app.view());
     assert!(ui.find("Settings").is_ok());
     assert!(ui.find("CC gate threshold").is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_modal_moves_and_traps_keyboard_focus() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    let (mut app, dir) = temp_app("settings-focus");
+
+    // Open Settings: focus moves immediately into the dialog on the first control.
+    let _ = app.update(Message::ToggleSettingsPanel);
+    assert!(app.state.show_settings_panel);
+    assert_eq!(app.state.settings_focus, Some(SettingsFocus::Close));
+    assert!(!app.state.location_input_focused);
+
+    // Render with Close focused.
+    {
+        let mut ui = simulator(app.view());
+        assert!(ui.find("Settings").is_ok());
+    }
+
+    // Repeated Tab visits all 31 controls in order and wraps back to Close.
+    for (idx, expected) in SettingsFocus::ALL.iter().enumerate() {
+        assert_eq!(
+            app.state.settings_focus,
+            Some(*expected),
+            "Tab step {idx} should focus {expected:?}"
+        );
+        assert_eq!(
+            app.state.location_input_focused,
+            *expected == SettingsFocus::LocationInput
+        );
+        if *expected == SettingsFocus::LocationInput {
+            let mut ui = simulator(app.view());
+            assert!(ui.find("Location (lat, lon or ZIP)").is_ok());
+        }
+        let _ = app.update(Message::KeyPressed(
+            Key::Named(keyboard::key::Named::Tab),
+            Modifiers::empty(),
+        ));
+    }
+    assert_eq!(app.state.settings_focus, Some(SettingsFocus::Close));
+
+    // Shift+Tab from Close wraps to UseCurrentSite and traverses backward inside the modal.
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::SHIFT,
+    ));
+    assert_eq!(
+        app.state.settings_focus,
+        Some(SettingsFocus::UseCurrentSite)
+    );
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::SHIFT,
+    ));
+    assert_eq!(
+        app.state.settings_focus,
+        Some(SettingsFocus::DetectLocation)
+    );
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::SHIFT,
+    ));
+    assert_eq!(app.state.settings_focus, Some(SettingsFocus::LocationInput));
+    assert!(app.state.location_input_focused);
+
+    // Background shortcuts are trapped and ignored while Settings is open.
+    for ch in ["f", "2", "l", "?"] {
+        let _ = app.update(Message::KeyPressed(
+            Key::Character(ch.into()),
+            Modifiers::empty(),
+        ));
+    }
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::F11),
+        Modifiers::empty(),
+    ));
+    assert_eq!(app.state.view_mode, ViewMode::Radar);
+    assert_eq!(app.state.product, Product::Reflectivity);
+    assert!(!app.state.show_location);
+    assert!(!app.state.show_shortcuts);
+    assert!(!app.state.fullscreen);
+    assert!(app.state.show_settings_panel);
+
+    // Tab back to Close, then step to ShowBorders and activate with Space & Enter.
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::empty(),
+    ));
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::empty(),
+    ));
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::empty(),
+    ));
+    assert_eq!(app.state.settings_focus, Some(SettingsFocus::Close));
+
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::empty(),
+    ));
+    assert_eq!(app.state.settings_focus, Some(SettingsFocus::ShowBorders));
+    let prev_borders = app.state.settings.show_borders;
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Space),
+        Modifiers::empty(),
+    ));
+    assert_ne!(app.state.settings.show_borders, prev_borders);
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Enter),
+        Modifiers::empty(),
+    ));
+    assert_eq!(app.state.settings.show_borders, prev_borders);
+
+    // Shift+Tab to Close and press Enter to close; focus state clears.
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Tab),
+        Modifiers::SHIFT,
+    ));
+    assert_eq!(app.state.settings_focus, Some(SettingsFocus::Close));
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Enter),
+        Modifiers::empty(),
+    ));
+    assert!(!app.state.show_settings_panel);
+    assert_eq!(app.state.settings_focus, None);
+    assert!(!app.state.location_input_focused);
+
+    // Reopen and close with Escape.
+    let _ = app.update(Message::ToggleSettingsPanel);
+    assert!(app.state.show_settings_panel);
+    assert_eq!(app.state.settings_focus, Some(SettingsFocus::Close));
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(keyboard::key::Named::Escape),
+        Modifiers::empty(),
+    ));
+    assert!(!app.state.show_settings_panel);
+    assert_eq!(app.state.settings_focus, None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
