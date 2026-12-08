@@ -1642,7 +1642,7 @@ fn resolve_contour_update<T: Clone>(
 
 fn basins_compatible(a: &str, b: &str) -> bool {
     match (canonical_basin(a), canonical_basin(b)) {
-        (Some(ba), Some(bb)) => ba == bb,
+        (Some(a_basin), Some(b_basin)) => a_basin == b_basin,
         _ => true,
     }
 }
