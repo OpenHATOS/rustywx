@@ -32,6 +32,14 @@ case "${1:-} ${2:-}" in
     printf '%s\n' "---CALL---" >>"$STUB_UPLOAD_LOG"
     printf '%s\n' "$@" >>"$STUB_UPLOAD_LOG"
     ;;
+  "release view")
+    # Final state: assets already on the release plus everything uploaded.
+    # STUB_DROP_ASSET simulates an asset that vanished.
+    {
+      jq -sr --arg t "$3" '.[][] | select(.tag_name == $t) | .assets[]?.name' "$STUB_RELEASES_FILE"
+      { grep -v -e '^---CALL---$' -e '^--' "$STUB_UPLOAD_LOG" || true; } | xargs -r -n1 basename
+    } | { if [ -n "${STUB_DROP_ASSET:-}" ]; then grep -vxF -- "$STUB_DROP_ASSET" || true; else cat; fi; }
+    ;;
   "release edit")
     shift 2
     printf '%s\n' "$@" >>"$STUB_EDIT_LOG"
@@ -170,6 +178,14 @@ run_upload false
 rc=$?
 check "case 5: missing local file fails before any upload" \
   "$([[ $rc != 0 && ! -s $STUB_UPLOAD_LOG ]] && echo 0 || echo 1)"
+
+# Case 6: an expected asset is missing from the release after upload -> job fails
+setup_case
+jq -n --arg t "$tag" --arg w "$win_zip" '[{tag_name: $t, draft: false, assets: [{name: $w}]}]' >"$STUB_RELEASES_FILE"
+STUB_DROP_ASSET="rustywx-${ver}-aarch64-apple-darwin.tar.gz" run_upload false
+rc=$?
+check "case 6: asset missing after upload fails the step" \
+  "$([[ $rc != 0 ]] && grep -Fq 'missing from release' "$work/case/stderr.log" && echo 0 || echo 1)"
 
 echo "$total checks, $bad failed"
 [[ $bad == 0 ]]

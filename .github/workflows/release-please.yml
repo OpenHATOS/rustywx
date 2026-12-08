@@ -860,6 +860,16 @@ jobs:
               echo "::notice::release $TAG already has all expected assets; nothing to upload"
             fi
           fi
+          # Re-read the release and require every expected asset, so a file
+          # that vanished between the listing and the upload cannot pass.
+          final=$(gh release view "$TAG" --json assets -q '.assets[].name')
+          for f in "${files[@]}"; do
+            base=$(basename "$f")
+            if ! grep -Fxq -- "$base" <<<"$final"; then
+              echo "::error::asset $base is missing from release $TAG after upload" >&2
+              exit 1
+            fi
+          done
 
   # Publish to crates.io once, after all target builds, the gate, and the GitHub release succeed.
   publish-crate:
