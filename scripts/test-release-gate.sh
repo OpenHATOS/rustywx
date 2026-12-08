@@ -239,7 +239,45 @@ fresh; run_case bad-sha "invalid source sha" "$needs" --source-sha abc
 fresh; run_case bad-helper-sha "invalid helper sha" "$needs" --helper-sha abc
 fresh; run_case bad-run-id "invalid run id" "$needs" --run-id 0
 fresh; run_case bad-run-attempt "invalid run attempt" "$needs" --run-attempt x
-fresh; run_case bad-mode "unsupported mode" "$needs" --mode production
+fresh; run_case bad-mode "unsupported mode" "$needs" --mode bogus
+
+# Production mode: 10 assets, release-* provenance, and an explicit --trusted-key.
+prod_manifest="$here/../.github/release/manifest.production.txt"
+fresh_prod() {
+  fresh
+  rm -f "$work/tree/build-linux-x86_64"/rehearsal-pubkey-*.asc "$work/tree/build-linux-aarch64"/rehearsal-pubkey-*.asc
+  for job in "${jobs[@]}"; do prov "$job" '.name = "release-'"$job"'-attempt-1"'; done
+}
+run_prod() {
+  local name=$1 want=$2; shift 2
+  local status=0 pass reason
+  printf '%s' "$needs" >"$work/needs.json"
+  rm -f "$work/gate.json"
+  "$gate" --mode production --version "$version" --tag "v$version" --source-sha "$sha" --helper-sha "$helper" \
+    --provenance "$work/provenance" --needs "$work/needs.json" --artifacts "$work/tree" --manifest "$prod_manifest" --out "$work/gate.json" \
+    --run-id 1 --run-attempt 1 "$@" >/dev/null 2>&1 || status=$?
+  total=$((total+1))
+  pass=$(jq -r '.pass' "$work/gate.json" 2>/dev/null) || pass=unreadable
+  reason=$(jq -r '.reason' "$work/gate.json" 2>/dev/null) || reason=unreadable
+  if [[ $want == PASS ]]; then
+    if [[ $status == 0 && $pass == true ]] && jq -e '(.assets | length) == 10 and (.artifacts | length) == 4 and .mode == "production"' "$work/gate.json" >/dev/null; then
+      echo "ok: $name"
+    else
+      echo "FAILED: $name (status $status, reason: $reason)" >&2; bad=$((bad+1))
+    fi
+  else
+    if [[ $status == 1 && $pass == false && $reason == *"$want"* ]] && jq -e '.assets == []' "$work/gate.json" >/dev/null; then
+      echo "ok: $name"
+    else
+      echo "FAILED: $name (status $status, pass $pass, reason: $reason, wanted: $want)" >&2; bad=$((bad+1))
+    fi
+  fi
+}
+fresh_prod; run_prod production-good-tree PASS --trusted-key "$work/proto/pubkey.asc"
+fresh_prod; run_prod production-missing-trusted-key "requires --trusted-key"
+fresh_prod; run_prod production-wrong-trusted-key "AppImage not authenticated" --trusted-key "$work/proto/other.asc"
+fresh_prod; cp "$work/proto/pubkey.asc" "$work/tree/build-linux-x86_64/rehearsal-pubkey-x86_64.asc"
+run_prod production-extra-rehearsal-pubkey "unexpected rehearsal-pubkey-x86_64.asc" --trusted-key "$work/proto/pubkey.asc"
 
 # A failure case must also leave a readable gate.json with no assets claimed.
 fresh; run_case no-assets-on-failure "needs.build-windows-x86_64.result is failure" "$(jq -c '.["build-windows-x86_64"].result = "failure"' <<<"$needs")"

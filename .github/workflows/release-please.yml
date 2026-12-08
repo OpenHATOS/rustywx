@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing vX.Y.Z tag to build and publish exactly once
+        description: Existing vX.Y.Z tag to build and publish
         required: true
         type: string
 
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 jobs:
-  # Maintains the release PR; on merge, cuts the tag + GitHub release.
+  # Maintains the release PR; on merge, cuts the tag + draft GitHub release.
   release-please:
     name: release-please
     if: ${{ github.event_name == 'push' }}
@@ -39,15 +39,14 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  # One-time recovery path for a pre-existing release tag that was not
-  # published by release-please. The checks below prevent dispatching an
-  # arbitrary ref or publishing a package whose version differs from the tag.
+  # Recovery path for a pre-existing release tag. Validates the tag name and
+  # package/manifest versions without creating or mutating any GitHub release.
   recovery:
     name: validate recovery release
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -72,53 +71,103 @@ jobs:
           echo "releases_created=true" >> "$GITHUB_OUTPUT"
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
-      # release-please normally creates this before the matrix starts. Do the
-      # same for recovery runs so parallel asset uploads have a release target.
-      - name: Create GitHub release if needed
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ inputs.tag_name }}
-        run: |
-          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release create "$TAG_NAME" --generate-notes
-          fi
-
-  # Build release binaries for each target and attach them to the release.
-  # Chained here (rather than on: release) because a release created with the
-  # default GITHUB_TOKEN does not trigger a separate `release` workflow.
-  build:
-    name: build (${{ matrix.target }})
+  # Pin both commits as full SHAs: source_sha (the tag commit being built) and
+  # helper_sha (the workflow/scripts commit on main). Every later job checks out
+  # these SHAs and verifies HEAD.
+  resolve:
+    name: resolve commits
     needs: [release-please, recovery]
     if: ${{ always() && (needs.release-please.outputs.releases_created == 'true' || needs.recovery.outputs.releases_created == 'true') }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            appimage_arch: x86_64
-            archive_ext: tar.gz
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            appimage_arch: aarch64
-            archive_ext: tar.gz
-          - runner: macos-14
-            target: aarch64-apple-darwin
-            archive_ext: tar.gz
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive_ext: zip
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      helper_sha: ${{ steps.resolve.outputs.helper_sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Linux GUI/audio build deps
-        if: runner.os == 'Linux'
+      - id: resolve
+        name: Resolve source and helper commits and version
+        env:
+          HELPER_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          RP_TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          [[ $HELPER_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "helper is not a full SHA" >&2; exit 1; }
+          test "$(git rev-parse HEAD)" = "$HELPER_SHA"
+          for f in scripts/release-gate.sh scripts/fetch-artifact.sh scripts/release-package-linux.sh \
+                   scripts/verify-appimage.sh scripts/crates-index-check.sh \
+                   packaging/appimage/build-appimage.sh packaging/linux/build-packages.sh \
+                   packaging/flatpak/build-flatpak.sh .github/release/manifest.production.txt; do
+            test -f "$f" || { echo "helper commit lacks $f" >&2; exit 1; }
+          done
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            tag=$INPUT_TAG
+          else
+            tag=$RP_TAG
+          fi
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $tag" >&2; exit 1; }
+          version=${tag#v}
+          if ! git rev-parse --verify "refs/tags/${tag}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          fi
+          source_sha=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
+          [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || { echo "source is not a full SHA" >&2; exit 1; }
+          pkg_version=$(git show "$source_sha:app/Cargo.toml" | awk -F '"' '/^version = / { print $2; exit }')
+          man_version=$(git show "$source_sha:.release-please-manifest.json" | awk -F '"' '/"app"/ { print $4; exit }')
+          test "$pkg_version" = "$version"
+          test "$man_version" = "$version"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "source_sha=$source_sha"
+            echo "helper_sha=$HELPER_SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag $tag, source $source_sha, helper $HELPER_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  build-linux-x86_64:
+    name: build (x86_64-unknown-linux-gnu)
+    needs: resolve
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      distro-artifact-id: ${{ steps.upload-distro.outputs.artifact-id }}
+      distro-artifact-digest: ${{ steps.upload-distro.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      native-smoke: ${{ steps.record.outputs.native-smoke }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - name: Install Linux GUI/audio build deps, verifier tools and package builders
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -135,200 +184,669 @@ jobs:
             desktop-file-utils \
             squashfs-tools \
             xvfb \
-            zsync
-
+            zsync \
+            file \
+            gnupg \
+            xauth \
+            python3 \
+            libxkbcommon0 \
+            rpm \
+            flatpak \
+            flatpak-builder
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
-
+          targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
         with:
-          key: ${{ matrix.target }}
-          lookup-only: true
-
-      # release-please bumps app/Cargo.toml but cannot maintain the
-      # workspace-root Cargo.lock. `cargo update --workspace` refreshes only
-      # the workspace-member version in the lock, leaving every registry dep
-      # pinned as committed, so the build below can stay --locked (reproducible).
-      - name: Sync workspace lockfile to bumped version
-        run: cargo update --workspace
-
+          workspaces: source
+          key: release-x86_64-unknown-linux-gnu
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
       - name: Build
-        run: cargo build --release --locked -p rustywx --target ${{ matrix.target }}
-
-      - name: Download verified AppImage tooling
-        if: runner.os == 'Linux'
         shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .tools
-          case '${{ matrix.appimage_arch }}' in
-            x86_64)
-              LINUXDEPLOY_SHA256=c86d6540f1df31061f02f539a2d3445f8d7f85cc3994eee1e74cd1ac97b76df0
-              APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
-              ;;
-            aarch64)
-              LINUXDEPLOY_SHA256=77d4d5918b5c9c7620dd74465c717ea59e8655eb83410cd86ebd24cec38c4679
-              APPIMAGETOOL_SHA256=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
-              ;;
-          esac
-          curl --fail --location --retry 3 --output .tools/linuxdeploy \
-            "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-${{ matrix.appimage_arch }}.AppImage"
-          curl --fail --location --retry 3 --output .tools/appimagetool \
-            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.appimage_arch }}.AppImage"
-          echo "$LINUXDEPLOY_SHA256  .tools/linuxdeploy" | sha256sum --check --strict
-          echo "$APPIMAGETOOL_SHA256  .tools/appimagetool" | sha256sum --check --strict
-          chmod +x .tools/linuxdeploy .tools/appimagetool
-
-      - name: Import AppImage signing key
-        if: runner.os == 'Linux'
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target x86_64-unknown-linux-gnu
+      - name: Check the build left Cargo.lock unchanged
         shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package signed AppImage, tarball and verify natively
         env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_ROOT: ${{ github.workspace }}/source
+          RELEASE_SIGN_MODE: production
           APPIMAGE_GPG_PRIVATE_KEY: ${{ secrets.APPIMAGE_GPG_PRIVATE_KEY }}
           APPIMAGE_GPG_PASSPHRASE: ${{ secrets.APPIMAGE_GPG_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          export GNUPGHOME="$(mktemp -d)"
-          chmod 700 "$GNUPGHOME"
-          printf '%s' "$APPIMAGE_GPG_PRIVATE_KEY" | gpg --batch --import
-          GPG_KEY_ID="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')"
-          test -n "$GPG_KEY_ID"
-          {
-            echo "GNUPGHOME=$GNUPGHOME"
-            echo "APPIMAGE_GPG_KEY_ID=$GPG_KEY_ID"
-            echo "APPIMAGETOOL_SIGN_PASSPHRASE=$APPIMAGE_GPG_PASSPHRASE"
-          } >> "$GITHUB_ENV"
-
-      - name: Package signed AppImage
-        if: runner.os == 'Linux'
-        shell: bash
+          APPIMAGE_GPG_FINGERPRINT: ${{ vars.APPIMAGE_GPG_FINGERPRINT }}
+        run: helper/scripts/release-package-linux.sh x86_64 x86_64-unknown-linux-gnu "$VERSION" "$GITHUB_WORKSPACE/out"
+      - name: Build and verify Linux distribution packages
         env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
-          LINUXDEPLOY: ${{ github.workspace }}/.tools/linuxdeploy
-          APPIMAGETOOL: ${{ github.workspace }}/.tools/appimagetool
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${TAG_NAME#v}"
-          packaging/appimage/build-appimage.sh \
-            --binary "target/${{ matrix.target }}/release/rustywx" \
-            --version "$VERSION" \
-            --arch "${{ matrix.appimage_arch }}"
-          desktop-file-validate build/appimage/AppDir/rustywx.desktop
-          appstreamcli validate build/appimage/AppDir/usr/share/metainfo/com.github.kerryhatcher.rustywx.metainfo.xml
-          APPIMAGE="dist/appimage/rustywx-${VERSION}-${{ matrix.appimage_arch }}.AppImage"
-          (cd dist/appimage && sha256sum --check "$(basename "$APPIMAGE").sha256")
-          "$APPIMAGE" --appimage-updateinformation | grep -Fx \
-            "gh-releases-zsync|kerryhatcher|rustywx|latest|$(basename "$APPIMAGE")"
-          "$APPIMAGE" --appimage-signature | grep -F -- 'BEGIN PGP SIGNATURE'
-          EXTRACT_DIR="$(mktemp -d)"
-          (
-            cd "$EXTRACT_DIR"
-            "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null
-            test -x squashfs-root/AppRun
-            test -x squashfs-root/usr/bin/rustywx
-            test -f squashfs-root/rustywx.desktop
-            test -f squashfs-root/rustywx.svg
-            test -f squashfs-root/usr/share/metainfo/com.github.kerryhatcher.rustywx.metainfo.xml
-            find squashfs-root/usr/lib -type f -name '*.so*' -print -quit | grep -q .
-          )
-          # A timeout means the GUI stayed alive; an immediate exit is a failed
-          # AppImage launch. APPIMAGE_EXTRACT_AND_RUN avoids FUSE dependence in CI.
-          set +e
-          APPIMAGE_EXTRACT_AND_RUN=1 timeout 10s xvfb-run -a "$APPIMAGE"
-          APPIMAGE_STATUS=$?
-          set -e
-          test "$APPIMAGE_STATUS" -eq 124
-          {
-            echo 'ASSET_PATH<<EOF'
-            echo "rustywx-${VERSION}-${{ matrix.target }}.tar.gz"
-            echo "dist/appimage/rustywx-${VERSION}-${{ matrix.appimage_arch }}.AppImage"
-            echo "dist/appimage/rustywx-${VERSION}-${{ matrix.appimage_arch }}.AppImage.zsync"
-            echo "dist/appimage/rustywx-${VERSION}-${{ matrix.appimage_arch }}.AppImage.sha256"
-            echo EOF
-          } >> "$GITHUB_ENV"
-
-      - name: Build Linux distribution packages
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm flatpak flatpak-builder
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
-          VERSION="${TAG_NAME#v}"
-          BINARY="target/${{ matrix.target }}/release/rustywx"
-          packaging/linux/build-packages.sh "$BINARY" "$VERSION" '${{ matrix.appimage_arch }}'
-          packaging/flatpak/build-flatpak.sh "$BINARY" "$VERSION" '${{ matrix.appimage_arch }}'
-          dpkg-deb --info "dist/linux/rustywx-$VERSION-${{ matrix.appimage_arch }}.deb"
-          rpm -qip "dist/linux/rustywx-$VERSION-${{ matrix.appimage_arch }}.rpm"
-          flatpak build-import-bundle build/flatpak-repo "dist/linux/rustywx-$VERSION-${{ matrix.appimage_arch }}.flatpak"
-
-      - name: Upload Linux distribution packages
-        if: runner.os == 'Linux'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
-        with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
-          files: |
-            dist/linux/*.deb
-            dist/linux/*.rpm
-            dist/linux/*.flatpak
-
-      - name: Package (unix)
-        if: runner.os != 'Windows'
+          BINARY="$GITHUB_WORKSPACE/source/target/x86_64-unknown-linux-gnu/release/rustywx"
+          helper/packaging/linux/build-packages.sh "$BINARY" "$VERSION" x86_64
+          helper/packaging/flatpak/build-flatpak.sh "$BINARY" "$VERSION" x86_64
+          dpkg-deb --info "helper/dist/linux/rustywx-${VERSION}-x86_64.deb"
+          rpm -qip "helper/dist/linux/rustywx-${VERSION}-x86_64.rpm"
+          flatpak build-import-bundle helper/build/flatpak-repo "helper/dist/linux/rustywx-${VERSION}-x86_64.flatpak"
+          mkdir -p "$GITHUB_WORKSPACE/out-distro"
+          cp "helper/dist/linux/rustywx-${VERSION}-x86_64.deb" \
+             "helper/dist/linux/rustywx-${VERSION}-x86_64.rpm" \
+             "helper/dist/linux/rustywx-${VERSION}-x86_64.flatpak" \
+             "$GITHUB_WORKSPACE/out-distro/"
+      - name: Record toolchain and native smoke outcome
+        id: record
         shell: bash
-        env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
+        working-directory: source
         run: |
           set -euo pipefail
-          VERSION="${TAG_NAME#v}"
-          STAGE="rustywx-${VERSION}-${{ matrix.target }}"
-          mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/rustywx" "$STAGE/"
-          cp README.md LICENSE "$STAGE/"
-          cp -R app/assets "$STAGE/assets"
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
-          if [[ "${{ runner.os }}" != Linux ]]; then
-            echo "ASSET_PATH=${STAGE}.tar.gz" >> "$GITHUB_ENV"
-          fi
-
-      - name: Package (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
-        run: |
-          $VERSION = "${env:TAG_NAME}".TrimStart("v")
-          $STAGE = "rustywx-$VERSION-${{ matrix.target }}"
-          New-Item -ItemType Directory -Path $STAGE | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/rustywx.exe" -Destination $STAGE
-          Copy-Item README.md,LICENSE -Destination $STAGE
-          Copy-Item -Recurse app/assets "$STAGE/assets"
-          Compress-Archive -Path $STAGE -DestinationPath "$STAGE.zip"
-          Add-Content -Path $env:GITHUB_ENV -Value "ASSET_PATH=$STAGE.zip"
-
-      - name: Upload release asset
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
+          {
+            echo "toolchain=$(rustc -Vv | tr '\n' ';')"
+            echo "native-smoke=pass"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload immutable release artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
-          files: ${{ env.ASSET_PATH }}
+          name: release-build-linux-x86_64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload immutable Linux distro packages
+        id: upload-distro
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: release-linux-packages-x86_64-attempt-${{ github.run_attempt }}
+          path: out-distro
+          if-no-files-found: error
+          retention-days: 7
 
-  # Publish to crates.io once, after all target builds succeed.
-  publish-crate:
-    name: cargo publish
-    needs: [release-please, recovery, build]
-    if: ${{ always() && needs.build.result == 'success' && (needs.release-please.outputs.releases_created == 'true' || needs.recovery.outputs.releases_created == 'true') }}
-    runs-on: ubuntu-latest
+  build-linux-aarch64:
+    name: build (aarch64-unknown-linux-gnu)
+    needs: resolve
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      distro-artifact-id: ${{ steps.upload-distro.outputs.artifact-id }}
+      distro-artifact-digest: ${{ steps.upload-distro.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      native-smoke: ${{ steps.record.outputs.native-smoke }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
           persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - name: Install Linux GUI/audio build deps, verifier tools and package builders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libudev-dev \
+            appstream \
+            desktop-file-utils \
+            squashfs-tools \
+            xvfb \
+            zsync \
+            file \
+            gnupg \
+            xauth \
+            python3 \
+            libxkbcommon0 \
+            rpm \
+            flatpak \
+            flatpak-builder
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          workspaces: source
+          key: release-aarch64-unknown-linux-gnu
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target aarch64-unknown-linux-gnu
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package signed AppImage, tarball and verify natively
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_ROOT: ${{ github.workspace }}/source
+          RELEASE_SIGN_MODE: production
+          APPIMAGE_GPG_PRIVATE_KEY: ${{ secrets.APPIMAGE_GPG_PRIVATE_KEY }}
+          APPIMAGE_GPG_PASSPHRASE: ${{ secrets.APPIMAGE_GPG_PASSPHRASE }}
+          APPIMAGE_GPG_FINGERPRINT: ${{ vars.APPIMAGE_GPG_FINGERPRINT }}
+        run: helper/scripts/release-package-linux.sh aarch64 aarch64-unknown-linux-gnu "$VERSION" "$GITHUB_WORKSPACE/out"
+      - name: Build and verify Linux distribution packages
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+          BINARY="$GITHUB_WORKSPACE/source/target/aarch64-unknown-linux-gnu/release/rustywx"
+          helper/packaging/linux/build-packages.sh "$BINARY" "$VERSION" aarch64
+          helper/packaging/flatpak/build-flatpak.sh "$BINARY" "$VERSION" aarch64
+          dpkg-deb --info "helper/dist/linux/rustywx-${VERSION}-aarch64.deb"
+          rpm -qip "helper/dist/linux/rustywx-${VERSION}-aarch64.rpm"
+          flatpak build-import-bundle helper/build/flatpak-repo "helper/dist/linux/rustywx-${VERSION}-aarch64.flatpak"
+          mkdir -p "$GITHUB_WORKSPACE/out-distro"
+          cp "helper/dist/linux/rustywx-${VERSION}-aarch64.deb" \
+             "helper/dist/linux/rustywx-${VERSION}-aarch64.rpm" \
+             "helper/dist/linux/rustywx-${VERSION}-aarch64.flatpak" \
+             "$GITHUB_WORKSPACE/out-distro/"
+      - name: Record toolchain and native smoke outcome
+        id: record
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          {
+            echo "toolchain=$(rustc -Vv | tr '\n' ';')"
+            echo "native-smoke=pass"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload immutable release artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: release-build-linux-aarch64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload immutable Linux distro packages
+        id: upload-distro
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: release-linux-packages-aarch64-attempt-${{ github.run_attempt }}
+          path: out-distro
+          if-no-files-found: error
+          retention-days: 7
 
+  build-macos-aarch64:
+    name: build (aarch64-apple-darwin)
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      archive-smoke: ${{ steps.archive.outputs.archive-smoke }}
+      launch-smoke: ${{ steps.launch.outputs.launch-smoke }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          workspaces: source
+          key: release-aarch64-apple-darwin
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target aarch64-apple-darwin
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="rustywx-${VERSION}-aarch64-apple-darwin"
+          mkdir -p "$STAGE" out
+          cp source/target/aarch64-apple-darwin/release/rustywx source/README.md source/LICENSE "$STAGE/"
+          cp -R source/app/assets "$STAGE/assets"
+          tar -czf "out/${STAGE}.tar.gz" "$STAGE"
+      - name: archive-smoke (unpack and check the executable format)
+        id: archive
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir smoke
+          tar -xzf "out/rustywx-${VERSION}-aarch64-apple-darwin.tar.gz" -C smoke
+          file "smoke/rustywx-${VERSION}-aarch64-apple-darwin/rustywx" | grep -F 'Mach-O 64-bit executable arm64'
+          echo "archive-smoke=pass" >> "$GITHUB_OUTPUT"
+      - name: launch-smoke (recorded, not gated here)
+        id: launch
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -uo pipefail
+          exe="smoke/rustywx-${VERSION}-aarch64-apple-darwin/rustywx"
+          "$exe" & pid=$!
+          sleep 10
+          if kill -0 "$pid" 2>/dev/null; then result=pass; kill "$pid" 2>/dev/null || true; else result=fail; fi
+          status=0
+          wait "$pid" || status=$?
+          echo "native launch exit status: $status"
+          echo "launch-smoke=$result" >> "$GITHUB_OUTPUT"
+          echo "native launch smoke: $result"
+      - name: Record toolchain
+        id: record
+        shell: bash
+        working-directory: source
+        run: echo "toolchain=$(rustc -Vv | tr '\n' ';')" >> "$GITHUB_OUTPUT"
+      - name: Upload immutable release artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: release-build-macos-aarch64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows-x86_64:
+    name: build (x86_64-pc-windows-msvc)
+    needs: resolve
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      archive-smoke: ${{ steps.archive.outputs.archive-smoke }}
+      launch-smoke: ${{ steps.launch.outputs.launch-smoke }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          workspaces: source
+          key: release-x86_64-pc-windows-msvc
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target x86_64-pc-windows-msvc
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $STAGE = "rustywx-$env:VERSION-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Path $STAGE, out | Out-Null
+          Copy-Item "source/target/x86_64-pc-windows-msvc/release/rustywx.exe" -Destination $STAGE
+          Copy-Item source/README.md,source/LICENSE -Destination $STAGE
+          Copy-Item -Recurse source/app/assets "$STAGE/assets"
+          Compress-Archive -Path $STAGE -DestinationPath "out/$STAGE.zip"
+      - name: archive-smoke (unpack and check the executable format)
+        id: archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive "out/rustywx-$env:VERSION-x86_64-pc-windows-msvc.zip" -DestinationPath smoke
+          $exe = "smoke/rustywx-$env:VERSION-x86_64-pc-windows-msvc/rustywx.exe"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'invalid DOS header' }
+          $offset = [BitConverter]::ToUInt32($bytes, 60)
+          if ($offset -gt $bytes.Length - 6 -or [BitConverter]::ToUInt32($bytes, $offset) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $offset + 4) -ne 0x8664) { throw 'invalid x64 PE header' }
+          "archive-smoke=pass" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: launch-smoke (recorded, not gated here)
+        id: launch
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -uo pipefail
+          exe="smoke/rustywx-${VERSION}-x86_64-pc-windows-msvc/rustywx.exe"
+          "$exe" & pid=$!
+          sleep 10
+          if kill -0 "$pid" 2>/dev/null; then result=pass; else result=fail; fi
+          kill "$pid" 2>/dev/null || true
+          status=0
+          wait "$pid" || status=$?
+          echo "native launch exit status: $status"
+          echo "launch-smoke=$result" >> "$GITHUB_OUTPUT"
+          echo "native launch smoke: $result"
+      - name: Record toolchain
+        id: record
+        shell: bash
+        working-directory: source
+        run: echo "toolchain=$(rustc -Vv | tr '\n' ';')" >> "$GITHUB_OUTPUT"
+      - name: Upload immutable release artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: release-build-windows-x86_64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  gate:
+    name: release gate
+    if: ${{ always() && needs.resolve.result == 'success' }}
+    needs:
+      - resolve
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-macos-aarch64
+      - build-windows-x86_64
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      pass: ${{ steps.record.outputs.pass }}
+      reason: ${{ steps.record.outputs.reason }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          persist-credentials: false
+      - name: Record needs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          mkdir -p artifacts provenance
+          printf '%s' "$NEEDS_JSON" > needs.json
+      - name: Fetch and authenticate artifacts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          set -uo pipefail
+          for job in build-linux-x86_64 build-linux-aarch64 build-macos-aarch64 build-windows-x86_64; do
+            [ "$(jq -r --arg j "$job" '.[$j].result // ""' needs.json)" = success ] || continue
+            id=$(jq -r --arg j "$job" '.[$j].outputs["artifact-id"] // ""' needs.json)
+            digest=$(jq -r --arg j "$job" '.[$j].outputs["artifact-digest"] // ""' needs.json)
+            if ! out=$(scripts/fetch-artifact.sh --repo "$REPO" --run-id "$GITHUB_RUN_ID" --id "$id" \
+                 --name "release-${job}-attempt-${GITHUB_RUN_ATTEMPT}" --digest "$digest" --head-sha "$HELPER_SHA" \
+                 --dest "artifacts/$job" --provenance "provenance/$job.json" 2>&1); then
+              printf '%s: %s\n' "$job" "$out" | tee fetch-error.txt >&2
+              exit 1
+            fi
+            echo "$out"
+          done
+      - name: Gate
+        id: gate
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+          APPIMAGE_GPG_PRIVATE_KEY: ${{ secrets.APPIMAGE_GPG_PRIVATE_KEY }}
+          APPIMAGE_GPG_FINGERPRINT: ${{ vars.APPIMAGE_GPG_FINGERPRINT }}
+        run: |
+          set -uo pipefail
+          trusted_key="$PWD/.github/release/appimage-signing.pub.asc"
+          gpghome=''
+          cleanup() {
+            if [ -n "$gpghome" ]; then
+              GNUPGHOME="$gpghome" gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+              rm -rf "$gpghome"
+            fi
+          }
+          trap cleanup EXIT
+          if [ ! -f "$trusted_key" ]; then
+            if [ -z "${APPIMAGE_GPG_PRIVATE_KEY:-}" ]; then
+              echo "missing trusted AppImage signing public key" >&2
+              exit 1
+            fi
+            gpghome=$(mktemp -d)
+            chmod 700 "$gpghome"
+            printf '%s' "$APPIMAGE_GPG_PRIVATE_KEY" | GNUPGHOME="$gpghome" gpg --batch --import
+            fpr=$(GNUPGHOME="$gpghome" gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')
+            if [ -n "${APPIMAGE_GPG_FINGERPRINT:-}" ] && [ "${fpr^^}" != "${APPIMAGE_GPG_FINGERPRINT^^}" ]; then
+              echo "APPIMAGE_GPG_FINGERPRINT mismatch" >&2
+              exit 1
+            fi
+            trusted_key="$PWD/trusted-appimage.pub.asc"
+            GNUPGHOME="$gpghome" gpg --batch --armor --export "$fpr" > "$trusted_key"
+          fi
+          scripts/release-gate.sh --mode production --trusted-key "$trusted_key" \
+            --version "$VERSION" --tag "$TAG" \
+            --source-sha "$SOURCE_SHA" --helper-sha "$HELPER_SHA" --needs needs.json \
+            --artifacts artifacts --provenance provenance \
+            --manifest .github/release/manifest.production.txt --out gate.json \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Record gate result
+        id: record
+        if: ${{ always() }}
+        run: |
+          if [ ! -f gate.json ]; then
+            reason='gate did not run to completion (an earlier step failed)'
+            if [ -f fetch-error.txt ]; then reason="artifact fetch failed: $(head -c 400 fetch-error.txt | tr '\n' ' ')"; fi
+            jq -n --arg r "$reason" '{pass: false, reason: $r}' > gate.json
+          fi
+          pass=$(jq -r '.pass' gate.json)
+          reason=$(jq -r '.reason' gate.json | head -c 400 | tr '\n' ' ')
+          { echo "pass=$pass"; echo "reason=$reason"; } >> "$GITHUB_OUTPUT"
+          { echo '### Production release gate'; echo '```json'; cat gate.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload gate record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: release-gate-attempt-${{ github.run_attempt }}
+          path: gate.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Require a passing gate record
+        if: ${{ always() }}
+        run: |
+          jq -e '.pass == true' gate.json >/dev/null || { echo "::error::release gate FAILED: $(jq -r '.reason' gate.json)"; exit 1; }
+
+  # Upload all verified assets and promote the draft release only after the gate passes.
+  publish-release:
+    name: publish release assets
+    needs:
+      - resolve
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-macos-aarch64
+      - build-windows-x86_64
+      - gate
+    if: ${{ needs.gate.result == 'success' && needs.gate.outputs.pass == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          persist-credentials: false
+      - name: Fetch authenticated release and Linux package artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts provenance
+          printf '%s' "$NEEDS_JSON" > needs.json
+          for job in build-linux-x86_64 build-linux-aarch64 build-macos-aarch64 build-windows-x86_64; do
+            id=$(jq -r --arg j "$job" '.[$j].outputs["artifact-id"]' needs.json)
+            digest=$(jq -r --arg j "$job" '.[$j].outputs["artifact-digest"]' needs.json)
+            scripts/fetch-artifact.sh --repo "$REPO" --run-id "$GITHUB_RUN_ID" --id "$id" \
+              --name "release-${job}-attempt-${GITHUB_RUN_ATTEMPT}" --digest "$digest" --head-sha "$HELPER_SHA" \
+              --dest "artifacts/$job" --provenance "provenance/$job.json"
+          done
+          for arch in x86_64 aarch64; do
+            job="build-linux-$arch"
+            id=$(jq -r --arg j "$job" '.[$j].outputs["distro-artifact-id"]' needs.json)
+            digest=$(jq -r --arg j "$job" '.[$j].outputs["distro-artifact-digest"]' needs.json)
+            scripts/fetch-artifact.sh --repo "$REPO" --run-id "$GITHUB_RUN_ID" --id "$id" \
+              --name "release-linux-packages-${arch}-attempt-${GITHUB_RUN_ATTEMPT}" --digest "$digest" --head-sha "$HELPER_SHA" \
+              --dest "artifacts/distro-$arch" --provenance "provenance/distro-$arch.json"
+          done
+      - name: Upload assets and promote release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS=' ' read -r job name; do
+            [[ -z $job || $job == \#* ]] && continue
+            file="artifacts/$job/${name//@VERSION@/$VERSION}"
+            test -s "$file"
+            files+=("$file")
+          done < .github/release/manifest.production.txt
+          for arch in x86_64 aarch64; do
+            for ext in deb rpm flatpak; do
+              file="artifacts/distro-$arch/rustywx-${VERSION}-${arch}.${ext}"
+              test -s "$file"
+              files+=("$file")
+            done
+          done
+          releases=$(gh api --paginate "repos/$REPO/releases?per_page=100")
+          match=$(jq -c --arg t "$TAG" '[.[] | select(.tag_name == $t)]' <<<"$releases")
+          count=$(jq length <<<"$match")
+          if [ "$count" -eq 0 ]; then
+            gh release create "$TAG" --draft --generate-notes
+            is_draft=true
+          elif [ "$count" -eq 1 ]; then
+            is_draft=$(jq -r '.[0].draft | tostring' <<<"$match")
+          else
+            echo "expected at most one release for $TAG, found $count" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber
+          if [ "$is_draft" = true ]; then
+            gh release edit "$TAG" --draft=false
+          fi
+
+  # Publish to crates.io once, after all target builds, the gate, and the GitHub release succeed.
+  publish-crate:
+    name: cargo publish
+    needs: [resolve, gate, publish-release]
+    if: ${{ needs.gate.result == 'success' && needs.gate.outputs.pass == 'true' && needs.publish-release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - name: Check crates.io index
+        id: index
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          action=$(helper/scripts/crates-index-check.sh --crate rustywx --version "$VERSION")
+          echo "action=$action" >> "$GITHUB_OUTPUT"
       - name: Install Linux GUI/audio build deps
+        if: steps.index.outputs.action == 'publish'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -341,19 +859,23 @@ jobs:
             libgl1-mesa-dev \
             libasound2-dev \
             libudev-dev
-
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        if: steps.index.outputs.action == 'publish'
         with:
           toolchain: stable
-
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-
-      # See build job: refresh only the workspace-member version in the lock
-      # so publish can stay --locked without cargo mutating pinned deps.
-      - name: Sync workspace lockfile to bumped version
-        run: cargo update --workspace
-
+        if: steps.index.outputs.action == 'publish'
+        with:
+          workspaces: source
+      - name: Check the committed lock is current
+        if: steps.index.outputs.action == 'publish'
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
       - name: Publish to crates.io
+        if: steps.index.outputs.action == 'publish'
+        shell: bash
+        working-directory: source
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish -p rustywx --locked

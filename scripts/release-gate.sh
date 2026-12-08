@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Fail-closed release gate: one predicate over the four build jobs.
 #
-# Usage: release-gate.sh --mode rehearsal-signed --version X.Y.Z --tag vX.Y.Z \
+# Usage: release-gate.sh --mode rehearsal-signed|production --version X.Y.Z --tag vX.Y.Z \
 #          --source-sha SHA --helper-sha SHA --needs needs.json --artifacts DIR \
-#          --provenance DIR --manifest FILE --out gate.json --run-id N --run-attempt N
+#          --provenance DIR --manifest FILE --out gate.json --run-id N --run-attempt N \
+#          [--trusted-key FILE]
 #
 # --source-sha is the commit that was built; --helper-sha is the commit that
 # supplied the workflow and scripts (they may differ). DIR holds one
@@ -17,15 +18,15 @@
 set -uo pipefail
 
 REQUIRED_JOBS=(build-linux-x86_64 build-linux-aarch64 build-macos-aarch64 build-windows-x86_64)
-mode='' version='' tag='' source_sha='' helper_sha='' needs='' artifacts='' provenance='' manifest='' out='' run_id='' run_attempt=''
+mode='' version='' tag='' source_sha='' helper_sha='' needs='' artifacts='' provenance='' manifest='' out='' run_id='' run_attempt='' trusted_key=''
 
-usage() { echo 'usage: release-gate.sh --mode rehearsal-signed --version V --tag T --source-sha S --helper-sha H --needs F --artifacts D --provenance D --manifest F --out F --run-id N --run-attempt N' >&2; exit 2; }
+usage() { echo 'usage: release-gate.sh --mode rehearsal-signed|production --version V --tag T --source-sha S --helper-sha H --needs F --artifacts D --provenance D --manifest F --out F --run-id N --run-attempt N [--trusted-key FILE]' >&2; exit 2; }
 while (($#)); do
   [[ $# -ge 2 ]] || usage
   case "$1" in
     --mode) mode=$2 ;; --version) version=$2 ;; --tag) tag=$2 ;; --source-sha) source_sha=$2 ;; --helper-sha) helper_sha=$2 ;; --provenance) provenance=$2 ;;
     --needs) needs=$2 ;; --artifacts) artifacts=$2 ;; --manifest) manifest=$2 ;; --out) out=$2 ;;
-    --run-id) run_id=$2 ;; --run-attempt) run_attempt=$2 ;;
+    --run-id) run_id=$2 ;; --run-attempt) run_attempt=$2 ;; --trusted-key) trusted_key=$2 ;;
     *) usage ;;
   esac
   shift 2
@@ -57,7 +58,14 @@ fail() {
 }
 
 # --- inputs ---------------------------------------------------------------
-[[ $mode == rehearsal-signed ]] || fail "unsupported mode: $mode"
+case "$mode" in
+  rehearsal-signed) artifact_prefix=rehearsal ;;
+  production)
+    artifact_prefix=release
+    [[ -n $trusted_key && -f $trusted_key && ! -L $trusted_key ]] || fail "production mode requires --trusted-key to name a regular file"
+    ;;
+  *) fail "unsupported mode: $mode" ;;
+esac
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "invalid version: $version"
 [[ $tag == "v$version" ]] || fail "tag $tag does not match version $version"
 [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || fail "invalid source sha"
@@ -116,7 +124,7 @@ done
 for job in "${REQUIRED_JOBS[@]}"; do
   record="$provenance/$job.json"
   [[ -f $record && ! -L $record ]] || fail "$job: provenance record is missing"
-  want_name="rehearsal-${job}-attempt-$run_attempt"
+  want_name="${artifact_prefix}-${job}-attempt-$run_attempt"
   p=$(jq -c . "$record") || fail "$job: unreadable provenance record"
   pf() { jq -r --arg k "$1" '.[$k] | if . == null then "" else tostring end' <<<"$p"; }
   [[ $(pf id) == "${job_id[$job]}" ]] || fail "$job: provenance names a different artifact id"
@@ -218,7 +226,12 @@ done <<<"$expected_all"
 for job in build-linux-x86_64 build-linux-aarch64; do
   arch=${job#build-linux-}
   image="$artifacts/$job/rustywx-$version-$arch.AppImage"
-  verify_out=$(APPIMAGE_TRUSTED_KEY="$artifacts/$job/rehearsal-pubkey-$arch.asc" \
+  if [[ $mode == production ]]; then
+    key_file=$trusted_key
+  else
+    key_file="$artifacts/$job/rehearsal-pubkey-$arch.asc"
+  fi
+  verify_out=$(APPIMAGE_TRUSTED_KEY="$key_file" \
     "$here/verify-appimage.sh" "$image" "$arch" "$version" static-signed 2>&1)
   verify_status=$?
   [[ $verify_status == 0 ]] || fail "$job: AppImage not authenticated: $(grep -m1 '^FAILED' <<<"$verify_out" || echo 'verifier failed')"

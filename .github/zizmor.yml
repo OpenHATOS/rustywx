@@ -3,7 +3,3 @@ rules:
     ignore:
       # Keep existing CARGO_REGISTRY_TOKEN publish flow; trusted publishing migration is out of scope.
       - release-please.yml
-  superfluous-actions:
-    ignore:
-      # Keep existing softprops/action-gh-release upload steps to avoid changing release publishing logic.
-      - release-please.yml

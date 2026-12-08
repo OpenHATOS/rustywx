@@ -15,27 +15,32 @@ live=release-please-config.json
 insp=.github/workflows/release-inspect.yml legacy=.github/workflows/release-please.yml
 code() { sed -e 's/[[:space:]]#.*$//' -e '/^[[:space:]]*#/d' "$@"; }
 
-# Legacy production flow: preserved, not draft-first, no new triggers into it.
+# Production flow: draft-first, staged and gated before publishing.
 t "live config keeps rust release-type, v-tags and the app package" \
   "$(rc jq -e '."release-type" == "rust" and ."include-v-in-tag" == true and ."include-component-in-tag" == false and .packages.app."package-name" == "rustywx"' "$live")"
-t "live config is not draft while the legacy upload path exists" "$(rc jq -e '(.draft // false) == false' "$live")"
-t "legacy release-please workflow still drives release-please" "$(rc grep -q 'googleapis/release-please-action@' "$legacy")"
+t "live config is draft-first while release-please.yml gates before promotion" "$(rc jq -e '.draft == true' "$live")"
+t "release-please workflow still drives release-please" "$(rc grep -q 'googleapis/release-please-action@' "$legacy")"
 # The live config must
-# match the base except for the one documented delta: the root Cargo.lock
-# extra-files entry (release-please's rust updater targets the nonexistent
-# app/Cargo.lock). Any other config change, or any other extra-files value, fails.
+# match the base except for the documented deltas: draft: true and the root
+# Cargo.lock extra-files entry (release-please's rust updater targets the
+# nonexistent app/Cargo.lock). Any other config change, or any other
+# extra-files value, fails.
 lock_extra='[{"type":"toml","path":"/Cargo.lock","jsonpath":"$.package[?(@.name.value==\u0027rustywx\u0027)].version"}]'
-strip_lock='del(.packages.app["extra-files"])'
+strip_deltas='del(.packages.app["extra-files"], .draft)'
 legacy_unchanged() {
   local base=${RELEASE_CONTRACT_BASE:-} ancestor
   [[ $base =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/null || return 1
   ancestor=$(git merge-base HEAD "$base" 2>/dev/null) || return 1
   if git diff --quiet "$ancestor" -- "$live"; then return 0; fi
-  [[ $(git show "$ancestor:$live" | jq -S -c "$strip_lock") == "$(jq -S -c "$strip_lock" "$live")" ]] || return 1
-  [[ $(git show "$ancestor:$live" | jq -c '.packages.app["extra-files"] // null') == null ]] || return 1
+  [[ $(git show "$ancestor:$live" | jq -S -c "$strip_deltas") == "$(jq -S -c "$strip_deltas" "$live")" ]] || return 1
+  [[ $(git show "$ancestor:$live" | jq -c '.draft // null') == null || $(git show "$ancestor:$live" | jq -c '.draft // null') == true ]] || return 1
+  [[ $(jq -c '.draft' "$live") == true ]] || return 1
+  local base_extra
+  base_extra=$(git show "$ancestor:$live" | jq -S -c '.packages.app["extra-files"] // null')
+  [[ $base_extra == null || $base_extra == "$(jq -S -c . <<<"$lock_extra")" ]] || return 1
   [[ $(jq -S -c '.packages.app["extra-files"]' "$live") == "$(jq -S -c . <<<"$lock_extra")" ]]
 }
-t "live config differs only by the documented Cargo.lock extra-files" \
+t "live config differs only by the documented draft and Cargo.lock extra-files deltas" \
   "$(rc legacy_unchanged)"
 t "release-please manifest and Cargo version agree" \
   "$(rc test "$(jq -r .app .release-please-manifest.json)" = "$(awk -F '"' '/^version = / { print $2; exit }' app/Cargo.toml)")"
