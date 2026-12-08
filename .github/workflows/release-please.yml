@@ -458,11 +458,8 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-        with:
-          lookup-only: true  # release builds never restore a shared cache (cache poisoning)
-          workspaces: source
-          key: release-aarch64-apple-darwin
+      # No rust-cache here: release builds of an untrusted ref run cold so a
+      # poisoned cache can never reach a published binary (CodeQL cache-poisoning).
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
@@ -560,11 +557,8 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-        with:
-          lookup-only: true  # release builds never restore a shared cache (cache poisoning)
-          workspaces: source
-          key: release-x86_64-pc-windows-msvc
+      # No rust-cache here: release builds of an untrusted ref run cold so a
+      # poisoned cache can never reach a published binary (CodeQL cache-poisoning).
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
