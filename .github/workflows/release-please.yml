@@ -9,6 +9,11 @@ on:
         description: Existing vX.Y.Z tag to build and publish
         required: true
         type: string
+      overwrite_assets:
+        description: Overwrite assets on an already-published GitHub release (ignored for drafts)
+        required: false
+        default: false
+        type: boolean
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,12 +22,17 @@ env:
 permissions:
   contents: read
 
+concurrency:
+  group: release-please-${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # Maintains the release PR; on merge, cuts the tag + draft GitHub release.
   release-please:
     name: release-please
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -45,12 +55,17 @@ jobs:
     name: validate recovery release
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
+      - name: Require main branch
+        run: |
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::release-please workflow_dispatch runs only from refs/heads/main (got $GITHUB_REF)"; exit 1; }
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
           ref: ${{ inputs.tag_name }}
@@ -79,6 +94,7 @@ jobs:
     needs: [release-please, recovery]
     if: ${{ always() && (needs.release-please.outputs.releases_created == 'true' || needs.recovery.outputs.releases_created == 'true') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -102,6 +118,7 @@ jobs:
           RP_TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::release-please runs only from refs/heads/main (got $GITHUB_REF)"; exit 1; }
           [[ $HELPER_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "helper is not a full SHA" >&2; exit 1; }
           test "$(git rev-parse HEAD)" = "$HELPER_SHA"
           for f in scripts/release-gate.sh scripts/fetch-artifact.sh scripts/release-package-linux.sh \
@@ -620,6 +637,10 @@ jobs:
       - build-macos-aarch64
       - build-windows-x86_64
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: release-gate-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -738,6 +759,10 @@ jobs:
       - gate
     if: ${{ needs.gate.result == 'success' && needs.gate.outputs.pass == 'true' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: release-publish-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: read
@@ -777,6 +802,7 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve.outputs.tag }}
           VERSION: ${{ needs.resolve.outputs.version }}
+          OVERWRITE_ASSETS: ${{ github.event_name == 'workflow_dispatch' && inputs.overwrite_assets || false }}
         run: |
           set -euo pipefail
           files=()
@@ -794,7 +820,7 @@ jobs:
             done
           done
           releases=$(gh api --paginate "repos/$REPO/releases?per_page=100")
-          match=$(jq -c --arg t "$TAG" '[.[] | select(.tag_name == $t)]' <<<"$releases")
+          match=$(jq -sc --arg t "$TAG" '[.[][] | select(.tag_name == $t)]' <<<"$releases")
           count=$(jq length <<<"$match")
           if [ "$count" -eq 0 ]; then
             gh release create "$TAG" --draft --generate-notes
@@ -805,9 +831,25 @@ jobs:
             echo "expected at most one release for $TAG, found $count" >&2
             exit 1
           fi
-          gh release upload "$TAG" "${files[@]}" --clobber
           if [ "$is_draft" = true ]; then
+            gh release upload "$TAG" "${files[@]}" --clobber
             gh release edit "$TAG" --draft=false
+          elif [ "$OVERWRITE_ASSETS" = true ]; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            existing=$(jq -r '.[0].assets[]?.name' <<<"$match")
+            conflicts=()
+            for f in "${files[@]}"; do
+              base=$(basename "$f")
+              if grep -Fxq -- "$base" <<<"$existing"; then
+                conflicts+=("$base")
+              fi
+            done
+            if [ "${#conflicts[@]}" -gt 0 ]; then
+              echo "::error::release $TAG is already published and already has assets (${conflicts[*]}); rerun with overwrite_assets=true to replace them" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${files[@]}"
           fi
 
   # Publish to crates.io once, after all target builds, the gate, and the GitHub release succeed.
@@ -816,6 +858,10 @@ jobs:
     needs: [resolve, gate, publish-release]
     if: ${{ needs.gate.result == 'success' && needs.gate.outputs.pass == 'true' && needs.publish-release.result == 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: release-crate-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -845,6 +891,7 @@ jobs:
           set -euo pipefail
           action=$(helper/scripts/crates-index-check.sh --crate rustywx --version "$VERSION")
           echo "action=$action" >> "$GITHUB_OUTPUT"
+          echo "crates.io index check for rustywx $VERSION: $action" >> "$GITHUB_STEP_SUMMARY"
       - name: Install Linux GUI/audio build deps
         if: steps.index.outputs.action == 'publish'
         run: |

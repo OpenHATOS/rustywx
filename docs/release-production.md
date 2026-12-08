@@ -1,47 +1,38 @@
-> Packaging update: the release-please workflow now also uploads Debian, RPM and Flatpak assets. The read-only inspection manifests below still describe the original 10-asset rehearsal contract and do not validate those additional assets.
+# Production release pipeline (issue #41)
 
-# Read-only release inspection (issue #41)
+Status: **The production release workflow (`release-please.yml`) is draft-first, staged, and gated before any asset upload, release promotion, or crates.io publication.**
 
-Status: **The inspection workflow and release scripts do not mutate the repository, releases, or registry.**
-There is no stage, promote, upload, delete, patch or publish code, no writer
-job, no environment binding, no secret and no write scope. The legacy
-production flow is **unchanged**.
+## Production release flow
 
-## Legacy production is untouched
+`release-please-config.json` configures `release-type: rust`, `include-v-in-tag: true`, `include-component-in-tag: false`, `draft: true`, `force-tag-creation: true`, and the root `/Cargo.lock` `extra-files` updater. `force-tag-creation: true` ensures the lightweight git tag `vX.Y.Z` is created alongside the draft GitHub release so `resolve` and `release-inspect.yml` can bind the exact tag commit before promotion.
 
-`release-please.yml` and `release-please-config.json` are byte-identical to
-the merge base with the supplied commit (checked by `scripts/test-release-contract.sh`).
-CI supplies the PR base SHA, the previous commit for pushes, or the checked-out
-SHA for manual runs. The check fails if the commit or merge base is unavailable.
-Nothing in this change
-dispatches or reruns `release-please.yml`, including its `tag_name`
-`workflow_dispatch`, and nothing changes how a release is cut, uploaded or
-published today. Switching to a draft-first flow, removing the legacy
-upload/publish path, and enabling any writer are separate changes that wait on
-the owner decisions below.
+`.github/workflows/release-please.yml` runs two entry paths, both gated by per-tag `concurrency` (`cancel-in-progress: false`) and job timeouts:
+
+1. **Normal release (`push` to `main`)**: `release-please` maintains the release PR and, on merge, creates the `vX.Y.Z` tag and a **draft** GitHub release.
+2. **Recovery dispatch (`workflow_dispatch`)**: restricted to `refs/heads/main` (enforced in both `recovery` before checkout and `resolve`). Takes `tag_name` (`vX.Y.Z`) and optional boolean `overwrite_assets` (default `false`). Validates the tag regex and that `app/Cargo.toml` and `.release-please-manifest.json` at the tag match the tag version.
+3. **`resolve`**: locks `source_sha` (the tag commit) and `helper_sha` (`github.sha` on `main`), verifies `refs/heads/main`, and checks required helper scripts and `.github/release/manifest.production.txt`.
+4. **Target builds (4 jobs, `timeout-minutes: 60`)**: `build-linux-x86_64`, `build-linux-aarch64`, `build-macos-aarch64`, and `build-windows-x86_64` check out `source_sha` and `helper_sha` separately, verify `--locked` builds, package release artifacts (with `RELEASE_SIGN_MODE=production` on Linux and `.deb`/`.rpm`/`.flatpak` distro packages), and upload immutable run-attempt artifacts.
+5. **`gate` (`timeout-minutes: 30`)**: fetches the four target artifacts with `scripts/fetch-artifact.sh` (verifying run ID, attempt, artifact ID, head SHA, and raw ZIP SHA-256 digest) and runs `scripts/release-gate.sh --mode production` against `.github/release/manifest.production.txt`. Fails closed on any missing or unverified target.
+6. **`publish-release` (`timeout-minutes: 30`)**: runs only when `gate` succeeds with `pass == 'true'`. Fetches both the gated target artifacts and the Linux distro package artifacts, creates a draft release if none exists for the tag, uploads all assets (refusing to overwrite existing assets on an already-published release unless `overwrite_assets=true`), and promotes the draft via `gh release edit --draft=false`.
+7. **`publish-crate` (`timeout-minutes: 30`)**: runs only after `gate` and `publish-release` succeed. Checks `scripts/crates-index-check.sh --crate rustywx --version "$VERSION"` and skips `cargo publish -p rustywx --locked` when that exact version is already on crates.io.
 
 ## What is in the tree
 
 | Piece | Role | Writes? |
 |---|---|---|
-| `release-rehearsal.yml`, `release-gate.sh`, `fetch-artifact.sh` | Native rehearsal build and the gate | no |
-| `release-inspect.yml` | Dispatch-only, main-only, `contents: read`: `guard`, `preflight`, `resolve` | no |
-| `release-preflight.sh` | Reads environments, reviewers, branch policy and the `APPIMAGE_GPG_FINGERPRINT` variable; fails closed; optional gate record check | no (GET only) |
+| `release-please.yml`, `release-please-config.json` | Draft-first, staged, and gated production release pipeline | yes (`publish-release`, `publish-crate`, `release-please`) |
+| `release-rehearsal.yml`, `release-gate.sh`, `fetch-artifact.sh` | Native rehearsal build and production/rehearsal release gate | no |
+| `release-inspect.yml` | Standalone dispatch-only, main-only, `contents: read` inspection (`guard`, `preflight`, `resolve`) | no |
+| `release-preflight.sh` | Reads environments, reviewers, branch policy, and `APPIMAGE_GPG_FINGERPRINT`; fails closed | no (GET only) |
 | `release-resolve.sh` | Binds one immutable draft candidate (release ID, lightweight tag, SHAs, versions) | no (GET only) |
-| `crates-index-check.sh` | Exact-version sparse-index check; only `skip`/`publish`, never publishes | no |
-| `.github/release/manifest.production.txt` | The strict 10-asset production set | n/a |
+| `crates-index-check.sh` | Exact-version sparse-index check; prints `skip` or `publish`, never publishes | no |
+| `.github/release/manifest.production.txt` | The strict 10-asset production set validated by `release-gate.sh` | n/a |
 
-When rerunning a rehearsal, rerun all jobs. The gate requires every build
-artifact to belong to the current attempt; rerunning only failed jobs leaves
-older artifacts and the gate rejects them.
+When rerunning a rehearsal or release, rerun all jobs. The gate requires every build artifact to belong to the current attempt; rerunning only failed jobs leaves older artifacts and the gate rejects them.
 
-`scripts/test-release-readonly.sh` (fixtures, stub `gh`/`curl` that fails the run
-on any non-GET request) and `scripts/test-release-contract.sh` (static checks
-for selected mutation paths and legacy files against the merge base) run in `ci.yml`.
+`scripts/test-release-readonly.sh` (fixtures with stub `gh`/`curl` that fail on any non-GET request), `scripts/test-release-contract.sh` (static contract checks against `RELEASE_CONTRACT_BASE`), and `scripts/test-release-contract-checkout.sh` run in `ci.yml`.
 
-Note: `release-inspect.yml` `preflight` is expected to **fail** until the owner
-creates the environments and variable it reads. That is the safe outcome, not a
-bug. Whether `GITHUB_TOKEN` can read the environment endpoints is unconfirmed.
+Note: `release-inspect.yml` `preflight` is expected to **fail** until the owner creates the environments and variable it reads. That is the safe outcome, not a bug. Whether `GITHUB_TOKEN` can read the environment endpoints is unconfirmed.
 
 ## Evidence recorded for #41
 
@@ -53,13 +44,9 @@ bug. Whether `GITHUB_TOKEN` can read the environment endpoints is unconfirmed.
 | macOS and Windows native launch smoke | **Failing**: GL context (pixel format) creation fails on the hosted runners. Not waived. |
 | AppImage signing key and approvals | **Pending** owner: committed public key `.github/release/appimage-signing.pub.asc`, `APPIMAGE_GPG_FINGERPRINT`, environments and reviewers. |
 
-## Pending owner decisions (nothing below is implemented)
+## Known gaps
 
-1. Gate `production` mode and the committed AppImage public key.
-2. Extraction of a reusable production build job from `release-rehearsal.yml`.
-3. Native launch-smoke fix (a GL-capable runner) or an explicit, recorded waiver.
-4. Admin changes: environments, reviewers, secrets and variables.
-5. Sandbox repository rehearsal of draft creation, resume and promotion.
-6. Draft-first release-please config, removal of the legacy upload path, and
-   any release writer. When these are approved they are designed and reviewed
-   as their own change; no dormant writer code is kept in the meantime.
+1. **Linux distro packages bypass the gate.** `publish-release` fetches and uploads the six `.deb`, `.rpm`, and `.flatpak` packages (`release-linux-packages-*-attempt-N`) with `fetch-artifact.sh` digest authentication and a `test -s` size check, while `gate` only validates the 10 assets listed in `.github/release/manifest.production.txt`. A corrupt distro package can therefore be published with `gate.json` `pass: true`.
+2. **Signing-key trust root is self-referential by default.** `.github/release/appimage-signing.pub.asc` is not yet committed in the repository, so `gate` falls back to deriving the trusted public key from `APPIMAGE_GPG_PRIVATE_KEY`, and both `scripts/release-package-linux.sh` and `gate` only compare `APPIMAGE_GPG_FINGERPRINT` when that repository variable is non-empty.
+3. **macOS and Windows `launch-smoke` failures are recorded, not gated.** `build-macos-aarch64` and `build-windows-x86_64` record `launch-smoke` (`pass|fail`) and `release-gate.sh` lists failures in `launch_smoke_failures` without blocking `pass: true` and without a formal waiver or GL-capable runner.
+4. **Production signing path is untested in CI fixtures.** `scripts/test-release-gate.sh` tests production gate verification on signed fixtures, but no automated test invokes `RELEASE_SIGN_MODE=production scripts/release-package-linux.sh` (key import, passphrase requirement, fingerprint check, and absence of `rehearsal-pubkey`).

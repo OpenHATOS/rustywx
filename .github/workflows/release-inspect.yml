@@ -1,11 +1,9 @@
 # READ-ONLY inspection for issue #41. This workflow can write nothing: every job
 # has `contents: read`, no secrets, no environments and no write scope, and the
-# scripts it calls make only GET requests. It is NOT wired to release-please.yml
-# and replaces nothing. The legacy upload/publish path in release-please.yml
-# (including its tag_name workflow_dispatch) stays exactly as it was; this
-# workflow never dispatches, reruns or modifies it. Staging, promotion and
-# registry publication are not implemented here; they wait on the owner
-# decisions listed in docs/release-production.md.
+# scripts it calls make only GET requests. It is a standalone inspection tool
+# and never dispatches, reruns, or modifies `release-please.yml`. The staged,
+# gated production release pipeline lives in `release-please.yml` and is
+# documented in `docs/release-production.md`.
 #
 # Trigger: workflow_dispatch only, from main only, with explicit immutable inputs
 # (full 40-hex SHAs and the draft release ID). No push, pull_request or
