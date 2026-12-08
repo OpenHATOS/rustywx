@@ -174,7 +174,7 @@ pub struct ContourPath {
 }
 
 /// A wind speed probability contour from a KMZ file.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindProbContour {
     /// Human-readable label (e.g. "5-10", "20-30", ">90%").
     pub label: String,
@@ -190,7 +190,7 @@ pub struct WindProbContour {
 }
 
 /// An arrival-time contour from a KMZ file.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArrivalTimeContour {
     /// Human-readable label (e.g. "Mon 8 am", "Tue 2 pm").
     pub label: String,
@@ -573,7 +573,27 @@ pub fn extract_kml_from_kmz(bytes: &[u8]) -> Result<String> {
 
 /// Parse wind probability contours from KML content.
 pub fn parse_wind_prob_kml(kml: &str, threshold_kt: u32) -> Vec<WindProbContour> {
-    parse_kml_placemarks(kml)
+    wind_prob_contours_from_placemarks(parse_kml_placemarks(kml), threshold_kt)
+}
+
+/// Parse wind probability contours from KML content, rejecting truncated or
+/// malformed documents instead of silently returning a prefix.
+pub fn parse_wind_prob_kml_checked(kml: &str, threshold_kt: u32) -> Result<Vec<WindProbContour>> {
+    let outcome = parse_kml_placemarks_raw(kml);
+    if let Some(reason) = outcome.incomplete_reason {
+        return Err(anyhow!("incomplete KML: {reason}"));
+    }
+    Ok(wind_prob_contours_from_placemarks(
+        outcome.placemarks,
+        threshold_kt,
+    ))
+}
+
+fn wind_prob_contours_from_placemarks(
+    placemarks: Vec<KmlPlacemark>,
+    threshold_kt: u32,
+) -> Vec<WindProbContour> {
+    placemarks
         .into_iter()
         .filter_map(|pm| {
             let label = pm.name.filter(|s| !s.is_empty())?;
@@ -594,7 +614,21 @@ pub fn parse_wind_prob_kml(kml: &str, threshold_kt: u32) -> Vec<WindProbContour>
 
 /// Parse arrival time contours from KML content.
 pub fn parse_arrival_kml(kml: &str) -> Vec<ArrivalTimeContour> {
-    parse_kml_placemarks(kml)
+    arrival_contours_from_placemarks(parse_kml_placemarks(kml))
+}
+
+/// Parse arrival time contours from KML content, rejecting truncated or
+/// malformed documents instead of silently returning a prefix.
+pub fn parse_arrival_kml_checked(kml: &str) -> Result<Vec<ArrivalTimeContour>> {
+    let outcome = parse_kml_placemarks_raw(kml);
+    if let Some(reason) = outcome.incomplete_reason {
+        return Err(anyhow!("incomplete KML: {reason}"));
+    }
+    Ok(arrival_contours_from_placemarks(outcome.placemarks))
+}
+
+fn arrival_contours_from_placemarks(placemarks: Vec<KmlPlacemark>) -> Vec<ArrivalTimeContour> {
+    placemarks
         .into_iter()
         .filter_map(|pm| {
             if pm.paths.is_empty() {
@@ -625,6 +659,11 @@ pub fn parse_arrival_kml(kml: &str) -> Vec<ArrivalTimeContour> {
         .collect()
 }
 
+struct KmlParseOutcome {
+    placemarks: Vec<KmlPlacemark>,
+    incomplete_reason: Option<String>,
+}
+
 #[derive(Default)]
 struct KmlPlacemark {
     name: Option<String>,
@@ -644,6 +683,10 @@ enum KmlFrame {
 }
 
 fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
+    parse_kml_placemarks_raw(kml).placemarks
+}
+
+fn parse_kml_placemarks_raw(kml: &str) -> KmlParseOutcome {
     use xml::reader::{ParserConfig, XmlEvent};
     const MAX_DEPTH: usize = 128;
     let parser = ParserConfig::new()
@@ -660,12 +703,14 @@ fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
     let mut current: Option<KmlPlacemark> = None;
     let mut text = String::new();
     let mut coordinates_valid = true;
+    let mut incomplete_reason = None;
     for event in parser {
         match event {
             Ok(XmlEvent::StartElement { name, .. }) => {
                 depth += 1;
                 if depth > MAX_DEPTH {
                     eprintln!("nhc: KML parse stopped: depth limit exceeded");
+                    incomplete_reason = Some("depth limit exceeded".to_string());
                     break;
                 }
                 if skip == 0 && stack.last() == Some(&KmlFrame::Coordinates) {
@@ -775,16 +820,21 @@ fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
             }
             Ok(XmlEvent::Doctype { .. }) => {
                 eprintln!("nhc: KML parse stopped: DOCTYPE is not supported");
+                incomplete_reason = Some("DOCTYPE is not supported".to_string());
                 break;
             }
             Err(e) => {
                 eprintln!("nhc: KML parse stopped: {e}");
+                incomplete_reason = Some(e.to_string());
                 break;
             }
             _ => {}
         }
     }
-    result
+    KmlParseOutcome {
+        placemarks: result,
+        incomplete_reason,
+    }
 }
 
 /// Reject the entire geometry on an invalid tuple, avoiding bridges across bad points.
@@ -1340,6 +1390,374 @@ pub fn parse_gis_storms(
         .collect()
 }
 
+// ── Phase-2 owned worker types & merge helpers ───────────────────────────
+
+/// Raw downloaded text product ready for background HTML parsing.
+#[derive(Clone, Debug)]
+pub struct RawTextProduct {
+    pub storm_id: String,
+    pub title: String,
+    pub url: String,
+    pub body: Vec<u8>,
+}
+
+/// Raw KMZ download state for one contour layer.
+#[derive(Clone, Debug, Default)]
+pub enum RawKmzInput {
+    #[default]
+    NotRequested,
+    Downloaded(Vec<u8>),
+    FetchFailed(String),
+}
+
+impl RawKmzInput {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Downloaded(bytes) => bytes.len(),
+            Self::NotRequested | Self::FetchFailed(_) => 0,
+        }
+    }
+}
+
+/// Raw or pre-parsed GeoJSON state for one MapServer GIS layer.
+#[derive(Clone, Debug)]
+pub enum RawGisLayer {
+    Parsed(Value),
+    Raw(Vec<u8>),
+    Failed,
+}
+
+impl RawGisLayer {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Raw(bytes) => bytes.len(),
+            Self::Parsed(_) | Self::Failed => 0,
+        }
+    }
+}
+
+/// Owned phase-2 inputs handed off to the shared background parse worker.
+#[derive(Clone)]
+pub struct NhcPhase2Input {
+    pub metas: Vec<StormMeta>,
+    pub image_products: Vec<(String, Vec<ImageProduct>)>,
+    pub text_products: Vec<RawTextProduct>,
+    pub gis_cone: RawGisLayer,
+    pub gis_track: RawGisLayer,
+    pub gis_points: RawGisLayer,
+    pub gis_ww: RawGisLayer,
+    pub kmz_wind_34: RawKmzInput,
+    pub kmz_wind_50: RawKmzInput,
+    pub kmz_wind_64: RawKmzInput,
+    pub kmz_earliest: RawKmzInput,
+    pub kmz_most_likely: RawKmzInput,
+}
+
+impl NhcPhase2Input {
+    /// Total raw byte size of payloads to be parsed on the worker.
+    pub fn payload_size(&self) -> usize {
+        self.text_products
+            .iter()
+            .map(|t| t.body.len())
+            .sum::<usize>()
+            + self.gis_cone.payload_len()
+            + self.gis_track.payload_len()
+            + self.gis_points.payload_len()
+            + self.gis_ww.payload_len()
+            + self.kmz_wind_34.payload_len()
+            + self.kmz_wind_50.payload_len()
+            + self.kmz_wind_64.payload_len()
+            + self.kmz_earliest.payload_len()
+            + self.kmz_most_likely.payload_len()
+    }
+}
+
+/// Outcome of parsing a single phase-2 contour product.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerUpdate<T> {
+    Absent,
+    Parsed(T),
+    Failed(String),
+}
+
+/// Per-layer failure flags for the four GIS MapServer layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GisLayerStatus {
+    pub cone_failed: bool,
+    pub track_failed: bool,
+    pub points_failed: bool,
+    pub ww_failed: bool,
+}
+
+impl GisLayerStatus {
+    fn all_failed(self) -> bool {
+        self.cone_failed && self.track_failed && self.points_failed && self.ww_failed
+    }
+
+    fn any_failed(self) -> bool {
+        self.cone_failed || self.track_failed || self.points_failed || self.ww_failed
+    }
+}
+
+/// Parsed phase-2 outputs returned by the shared background parse worker.
+pub struct NhcPhase2Output {
+    pub metas: Vec<StormMeta>,
+    pub image_products: Vec<(String, Vec<ImageProduct>)>,
+    pub text_products: Vec<(String, Vec<TextProduct>)>,
+    pub gis_storms: Vec<StormGis>,
+    pub gis_status: GisLayerStatus,
+    pub wind_probs_34kt: LayerUpdate<Vec<WindProbContour>>,
+    pub wind_probs_50kt: LayerUpdate<Vec<WindProbContour>>,
+    pub wind_probs_64kt: LayerUpdate<Vec<WindProbContour>>,
+    pub earliest_arrival: LayerUpdate<Vec<ArrivalTimeContour>>,
+    pub most_likely_arrival: LayerUpdate<Vec<ArrivalTimeContour>>,
+}
+
+fn resolve_gis_layer(layer: RawGisLayer) -> (Option<Value>, bool) {
+    match layer {
+        RawGisLayer::Parsed(v) => (Some(v), false),
+        RawGisLayer::Raw(bytes) => {
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Ok(val) = parse_gis_layer(text)
+            {
+                (Some(val), false)
+            } else {
+                (None, true)
+            }
+        }
+        RawGisLayer::Failed => (None, true),
+    }
+}
+
+fn parse_wind_prob_kmz_input(
+    input: RawKmzInput,
+    threshold_kt: u32,
+) -> LayerUpdate<Vec<WindProbContour>> {
+    match input {
+        RawKmzInput::NotRequested => LayerUpdate::Absent,
+        RawKmzInput::FetchFailed(e) => LayerUpdate::Failed(e),
+        RawKmzInput::Downloaded(bytes) => {
+            match extract_kml_from_kmz(&bytes)
+                .and_then(|kml| parse_wind_prob_kml_checked(&kml, threshold_kt))
+            {
+                Ok(contours) => LayerUpdate::Parsed(contours),
+                Err(e) => {
+                    eprintln!("nhc: wind prob {threshold_kt}kt KMZ error: {e:#}");
+                    LayerUpdate::Failed(format!("{e:#}"))
+                }
+            }
+        }
+    }
+}
+
+fn parse_arrival_kmz_input(
+    input: RawKmzInput,
+    label: &str,
+) -> LayerUpdate<Vec<ArrivalTimeContour>> {
+    match input {
+        RawKmzInput::NotRequested => LayerUpdate::Absent,
+        RawKmzInput::FetchFailed(e) => LayerUpdate::Failed(e),
+        RawKmzInput::Downloaded(bytes) => {
+            match extract_kml_from_kmz(&bytes).and_then(|kml| parse_arrival_kml_checked(&kml)) {
+                Ok(contours) => LayerUpdate::Parsed(contours),
+                Err(e) => {
+                    eprintln!("nhc: {label} KMZ error: {e:#}");
+                    LayerUpdate::Failed(format!("{e:#}"))
+                }
+            }
+        }
+    }
+}
+
+/// Run all CPU-bound phase-2 parsing (text products, GIS GeoJSON, GIS assembly,
+/// KMZ decompression, and checked KML contour parsing) off the UI thread.
+pub fn parse_phase2(input: NhcPhase2Input) -> NhcPhase2Output {
+    let mut text_products: Vec<(String, Vec<TextProduct>)> = Vec::new();
+    for raw in input.text_products {
+        let product = parse_text_product(
+            &raw.title,
+            &raw.url,
+            std::str::from_utf8(&raw.body).unwrap_or(""),
+        );
+        if let Some(entry) = text_products.iter_mut().find(|(id, _)| *id == raw.storm_id) {
+            entry.1.push(product);
+        } else {
+            text_products.push((raw.storm_id, vec![product]));
+        }
+    }
+
+    let (cone_val, cone_failed) = resolve_gis_layer(input.gis_cone);
+    let (track_val, track_failed) = resolve_gis_layer(input.gis_track);
+    let (points_val, points_failed) = resolve_gis_layer(input.gis_points);
+    let (ww_val, ww_failed) = resolve_gis_layer(input.gis_ww);
+
+    let gis_storms = parse_gis_storms(
+        cone_val.as_ref(),
+        track_val.as_ref(),
+        points_val.as_ref(),
+        ww_val.as_ref(),
+    );
+
+    NhcPhase2Output {
+        metas: input.metas,
+        image_products: input.image_products,
+        text_products,
+        gis_storms,
+        gis_status: GisLayerStatus {
+            cone_failed,
+            track_failed,
+            points_failed,
+            ww_failed,
+        },
+        wind_probs_34kt: parse_wind_prob_kmz_input(input.kmz_wind_34, 34),
+        wind_probs_50kt: parse_wind_prob_kmz_input(input.kmz_wind_50, 50),
+        wind_probs_64kt: parse_wind_prob_kmz_input(input.kmz_wind_64, 64),
+        earliest_arrival: parse_arrival_kmz_input(input.kmz_earliest, "earliest arrival"),
+        most_likely_arrival: parse_arrival_kmz_input(input.kmz_most_likely, "most likely arrival"),
+    }
+}
+
+fn bundles_share_active_storm(prev: &[StormMeta], next: &[StormMeta]) -> bool {
+    next.iter()
+        .any(|n| prev.iter().any(|p| p.id.eq_ignore_ascii_case(&n.id)))
+}
+
+fn resolve_contour_update<T: Clone>(
+    update: LayerUpdate<Vec<T>>,
+    previous: Option<&Vec<T>>,
+    compatible: bool,
+) -> Vec<T> {
+    match update {
+        LayerUpdate::Absent => Vec::new(),
+        LayerUpdate::Parsed(v) => v,
+        LayerUpdate::Failed(_) => {
+            if compatible {
+                previous.cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn basins_compatible(a: &str, b: &str) -> bool {
+    match (canonical_basin(a), canonical_basin(b)) {
+        (Some(ba), Some(bb)) => ba == bb,
+        _ => true,
+    }
+}
+
+fn find_compatible_prev_gis<'a>(
+    storm: &StormGis,
+    prev_storms: &'a [StormGis],
+) -> Option<&'a StormGis> {
+    if let Some(id) = &storm.track_identity {
+        let matches: Vec<_> = prev_storms
+            .iter()
+            .filter(|p| {
+                p.track_identity
+                    .as_ref()
+                    .is_some_and(|pid| pid.basin == id.basin && pid.storm_num == id.storm_num)
+            })
+            .collect();
+        return (matches.len() == 1).then(|| matches[0]);
+    }
+    if !storm.bin_number.is_empty() {
+        let matches: Vec<_> = prev_storms
+            .iter()
+            .filter(|p| {
+                bins_match(&p.bin_number, &storm.bin_number)
+                    && basins_compatible(&p.basin, &storm.basin)
+            })
+            .collect();
+        return (matches.len() == 1).then(|| matches[0]);
+    }
+    if let Some(key) = gis_name_key(&storm.name) {
+        let matches: Vec<_> = prev_storms
+            .iter()
+            .filter(|p| {
+                p.bin_number.is_empty()
+                    && gis_name_key(&p.name).as_deref() == Some(key.as_str())
+                    && basins_compatible(&p.basin, &storm.basin)
+            })
+            .collect();
+        return (matches.len() == 1).then(|| matches[0]);
+    }
+    None
+}
+
+/// Merge parsed phase-2 output into an `NhcBundle`, retaining compatible
+/// last-good layers on failure while letting valid empty products clear old data.
+pub fn merge_phase2_bundle(output: NhcPhase2Output, previous: Option<&NhcBundle>) -> NhcBundle {
+    let kmz_compatible =
+        previous.is_some_and(|prev| bundles_share_active_storm(&prev.metas, &output.metas));
+    let gis_compatible = previous.is_some_and(|prev| {
+        bundles_share_active_storm(&prev.metas, &output.metas)
+            || (prev.metas.is_empty() && output.metas.is_empty())
+    });
+
+    let mut gis_storms = output.gis_storms;
+    if output.gis_status.all_failed() {
+        if let Some(prev) = previous.filter(|_| gis_compatible) {
+            gis_storms = prev.gis_storms.clone();
+        }
+    } else if output.gis_status.any_failed()
+        && let Some(prev) = previous.filter(|_| gis_compatible)
+    {
+        for storm in &mut gis_storms {
+            if let Some(prev_storm) = find_compatible_prev_gis(storm, &prev.gis_storms) {
+                if output.gis_status.cone_failed && storm.cone.is_empty() {
+                    storm.cone = prev_storm.cone.clone();
+                }
+                if output.gis_status.track_failed && storm.track.is_empty() {
+                    storm.track = prev_storm.track.clone();
+                    if storm.track_identity.is_none() {
+                        storm.track_identity = prev_storm.track_identity.clone();
+                    }
+                }
+                if output.gis_status.points_failed && storm.points.is_empty() {
+                    storm.points = prev_storm.points.clone();
+                }
+                if output.gis_status.ww_failed && storm.watches_warnings.is_empty() {
+                    storm.watches_warnings = prev_storm.watches_warnings.clone();
+                }
+            }
+        }
+    }
+
+    NhcBundle {
+        metas: output.metas,
+        gis_storms,
+        text_products: output.text_products,
+        image_products: output.image_products,
+        wind_probs_34kt: resolve_contour_update(
+            output.wind_probs_34kt,
+            previous.map(|p| &p.wind_probs_34kt),
+            kmz_compatible,
+        ),
+        wind_probs_50kt: resolve_contour_update(
+            output.wind_probs_50kt,
+            previous.map(|p| &p.wind_probs_50kt),
+            kmz_compatible,
+        ),
+        wind_probs_64kt: resolve_contour_update(
+            output.wind_probs_64kt,
+            previous.map(|p| &p.wind_probs_64kt),
+            kmz_compatible,
+        ),
+        earliest_arrival: resolve_contour_update(
+            output.earliest_arrival,
+            previous.map(|p| &p.earliest_arrival),
+            kmz_compatible,
+        ),
+        most_likely_arrival: resolve_contour_update(
+            output.most_likely_arrival,
+            previous.map(|p| &p.most_likely_arrival),
+            kmz_compatible,
+        ),
+    }
+}
+
 // ── Fetch state machine ──────────────────────────────────────────────────
 
 /// Kind of a phase-2 dependent request.
@@ -1371,24 +1789,54 @@ struct PendingRequest {
     kind: PendingKind,
 }
 
+/// In-flight phase-2 network collector holding raw downloaded bytes.
+struct Phase2Collector {
+    metas: Vec<StormMeta>,
+    pending: Vec<PendingRequest>,
+    image_products: Vec<(String, Vec<ImageProduct>)>,
+    text_products: Vec<RawTextProduct>,
+    gis_cone: RawGisLayer,
+    gis_track: RawGisLayer,
+    gis_points: RawGisLayer,
+    gis_ww: RawGisLayer,
+    kmz_wind_34: RawKmzInput,
+    kmz_wind_50: RawKmzInput,
+    kmz_wind_64: RawKmzInput,
+    kmz_earliest: RawKmzInput,
+    kmz_most_likely: RawKmzInput,
+}
+
+impl Phase2Collector {
+    fn into_input(self) -> NhcPhase2Input {
+        NhcPhase2Input {
+            metas: self.metas,
+            image_products: self.image_products,
+            text_products: self.text_products,
+            gis_cone: self.gis_cone,
+            gis_track: self.gis_track,
+            gis_points: self.gis_points,
+            gis_ww: self.gis_ww,
+            kmz_wind_34: self.kmz_wind_34,
+            kmz_wind_50: self.kmz_wind_50,
+            kmz_wind_64: self.kmz_wind_64,
+            kmz_earliest: self.kmz_earliest,
+            kmz_most_likely: self.kmz_most_likely,
+        }
+    }
+}
+
 /// Phases of the NHC fetch state machine.
 enum NhcFetchPhase {
     /// Not fetching.
     Idle,
     /// Phase 1: CurrentStorms.json + 4 GIS layers in flight.
     Phase1,
-    /// Network payloads have been handed to the background parser.
+    /// Phase 1 network payloads handed to the background parser.
     AwaitingMetadata,
-    /// Phase 2: per-storm text/image/KMZ requests in flight.
-    Phase2 {
-        metas: Vec<StormMeta>,
-        pending: Vec<PendingRequest>,
-        results: NhcBundle,
-        gis_cone: Option<Value>,
-        gis_track: Option<Value>,
-        gis_points: Option<Value>,
-        gis_ww: Option<Value>,
-    },
+    /// Phase 2: per-storm text/image/KMZ/late-GIS requests in flight.
+    Phase2(Box<Phase2Collector>),
+    /// Phase 2 raw payloads handed to the background parser.
+    AwaitingPhase2,
     /// Complete — bundle ready to consume.
     Complete(NhcBundle),
     /// Error occurred.
@@ -1411,6 +1859,7 @@ pub struct NhcMetadataBodies {
 
 pub enum NhcPoll {
     Metadata(NhcMetadataBodies),
+    Phase2(Box<NhcPhase2Input>),
     Complete(NhcBundle),
 }
 
@@ -1433,7 +1882,10 @@ impl NhcFetchState {
     pub fn is_fetching(&self) -> bool {
         matches!(
             self.phase,
-            NhcFetchPhase::Phase1 | NhcFetchPhase::AwaitingMetadata | NhcFetchPhase::Phase2 { .. }
+            NhcFetchPhase::Phase1
+                | NhcFetchPhase::AwaitingMetadata
+                | NhcFetchPhase::Phase2(_)
+                | NhcFetchPhase::AwaitingPhase2
         )
     }
 
@@ -1476,18 +1928,10 @@ impl NhcFetchState {
                 None
             }
 
-            NhcFetchPhase::Phase2 {
-                metas,
-                pending,
-                results,
-                gis_cone,
-                gis_track,
-                gis_points,
-                gis_ww,
-            } => {
-                self.poll_phase2(
-                    net, metas, pending, results, gis_cone, gis_track, gis_points, gis_ww,
-                );
+            NhcFetchPhase::Phase2(collector) => self.poll_phase2(net, *collector),
+
+            NhcFetchPhase::AwaitingPhase2 => {
+                self.phase = NhcFetchPhase::AwaitingPhase2;
                 None
             }
 
@@ -1523,23 +1967,31 @@ impl NhcFetchState {
         })))
     }
 
-    /// Quietly abandon only cycles that depend on metadata parsing.
+    /// Quietly abandon an in-flight NHC cycle, cancelling any outstanding net IDs.
     pub fn abandon_cycle_quietly(&mut self) -> bool {
         self.abandon_cycle_quietly_with(&mut HttpNet)
     }
 
     pub fn abandon_cycle_quietly_with(&mut self, net: &mut impl NetPort) -> bool {
-        if matches!(
-            self.phase,
-            NhcFetchPhase::Phase1 | NhcFetchPhase::AwaitingMetadata
-        ) {
-            for id in phase_one_net_ids() {
-                net.cancel(&id);
+        match std::mem::replace(&mut self.phase, NhcFetchPhase::Idle) {
+            NhcFetchPhase::Phase1 | NhcFetchPhase::AwaitingMetadata => {
+                for id in phase_one_net_ids() {
+                    net.cancel(&id);
+                }
+                true
             }
-            self.phase = NhcFetchPhase::Idle;
-            true
-        } else {
-            false
+            NhcFetchPhase::Phase2(collector) => {
+                for req in collector.pending {
+                    net.cancel(&req.net_id);
+                }
+                true
+            }
+            NhcFetchPhase::AwaitingPhase2 => true,
+            phase
+            @ (NhcFetchPhase::Idle | NhcFetchPhase::Complete(_) | NhcFetchPhase::Error(_)) => {
+                self.phase = phase;
+                false
+            }
         }
     }
 
@@ -1577,7 +2029,7 @@ impl NhcFetchState {
 
         // Build phase-2 pending requests.
         let mut pending: Vec<PendingRequest> = Vec::new();
-        let mut results = NhcBundle::default();
+        let mut image_products: Vec<(String, Vec<ImageProduct>)> = Vec::new();
 
         // Add GIS layers that haven't arrived yet to the pending list so
         // the completion check waits for them.
@@ -1630,13 +2082,11 @@ impl NhcFetchState {
                 });
             }
 
-            // Store image product metadata (without bytes yet) in results.
-            results.image_products.push((meta.id.clone(), images));
+            // Store image product metadata (without bytes yet).
+            image_products.push((meta.id.clone(), images));
 
             // KMZ: wind probs (only fire once per threshold — basin-wide).
-            // We'll deduplicate by checking if we already fired a request for
-            // this threshold.
-            // Earliest arrival (per storm).
+            // Earliest arrival (first eligible storm).
             if !earliest_fired && !meta.earliest_arrival_kmz.is_empty() {
                 earliest_fired = true;
                 let net_id = "nhc-kmz-earliest".to_string();
@@ -1680,30 +2130,22 @@ impl NhcFetchState {
             }
         }
 
-        results.metas = metas;
-
-        if pending.is_empty() {
-            // No dependent requests — assemble and complete.
-            results.gis_storms = parse_gis_storms(
-                gis_cone_val.as_ref(),
-                gis_track_val.as_ref(),
-                gis_points_val.as_ref(),
-                gis_ww_val.as_ref(),
-            );
-            // If GIS layers haven't arrived yet, we still complete with what
-            // we have. GIS layers will be empty until the next cycle.
-            self.phase = NhcFetchPhase::Complete(results);
-        } else {
-            self.phase = NhcFetchPhase::Phase2 {
-                metas: results.metas.clone(),
-                pending,
-                results,
-                gis_cone: gis_cone_val,
-                gis_track: gis_track_val,
-                gis_points: gis_points_val,
-                gis_ww: gis_ww_val,
-            };
-        }
+        let collector = Phase2Collector {
+            metas,
+            pending,
+            image_products,
+            text_products: Vec::new(),
+            gis_cone: gis_cone_val.map_or(RawGisLayer::Failed, RawGisLayer::Parsed),
+            gis_track: gis_track_val.map_or(RawGisLayer::Failed, RawGisLayer::Parsed),
+            gis_points: gis_points_val.map_or(RawGisLayer::Failed, RawGisLayer::Parsed),
+            gis_ww: gis_ww_val.map_or(RawGisLayer::Failed, RawGisLayer::Parsed),
+            kmz_wind_34: RawKmzInput::NotRequested,
+            kmz_wind_50: RawKmzInput::NotRequested,
+            kmz_wind_64: RawKmzInput::NotRequested,
+            kmz_earliest: RawKmzInput::NotRequested,
+            kmz_most_likely: RawKmzInput::NotRequested,
+        };
+        self.phase = NhcFetchPhase::Phase2(Box::new(collector));
     }
 
     pub fn reject_metadata(&mut self, error: String) {
@@ -1712,107 +2154,78 @@ impl NhcFetchState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Complete phase 2 after the background parser finishes, merging with any
+    /// compatible last-good bundle.
+    pub fn accept_phase2(&mut self, output: NhcPhase2Output, previous: Option<&NhcBundle>) {
+        if !matches!(self.phase, NhcFetchPhase::AwaitingPhase2) {
+            return;
+        }
+        self.phase = NhcFetchPhase::Complete(merge_phase2_bundle(output, previous));
+    }
+
+    pub fn reject_phase2(&mut self, error: String) {
+        if matches!(self.phase, NhcFetchPhase::AwaitingPhase2) {
+            self.phase = NhcFetchPhase::Error(error);
+        }
+    }
+
     fn poll_phase2(
         &mut self,
         net: &mut impl NetPort,
-        _metas: Vec<StormMeta>,
-        mut pending: Vec<PendingRequest>,
-        mut results: NhcBundle,
-        mut gis_cone: Option<Value>,
-        mut gis_track: Option<Value>,
-        mut gis_points: Option<Value>,
-        mut gis_ww: Option<Value>,
-    ) {
-        // Poll all pending requests.
+        mut collector: Phase2Collector,
+    ) -> Option<Result<NhcPoll>> {
+        // Poll all pending requests, storing only raw bytes on the UI thread.
         let mut still_pending = Vec::new();
-        for req in pending.drain(..) {
+        for req in collector.pending.drain(..) {
             let resp = net.poll(&req.net_id);
             match resp {
                 NetPoll::Pending | NetPoll::Missing => {
-                    // Still pending.
                     still_pending.push(req);
                 }
-                NetPoll::Done(Ok(r)) => {
-                    // Completed — process based on kind.
-                    match req.kind {
-                        PendingKind::TextProduct {
+                NetPoll::Done(Ok(r)) => match req.kind {
+                    PendingKind::TextProduct {
+                        storm_id,
+                        title,
+                        url,
+                    } => {
+                        collector.text_products.push(RawTextProduct {
                             storm_id,
                             title,
                             url,
-                        } => {
-                            let product = parse_text_product(
-                                &title,
-                                &url,
-                                std::str::from_utf8(&r).unwrap_or(""),
-                            );
-                            if let Some(entry) = results
-                                .text_products
+                            body: r,
+                        });
+                    }
+                    PendingKind::Image { storm_id, index } => {
+                        if !r.is_empty()
+                            && let Some(entry) = collector
+                                .image_products
                                 .iter_mut()
                                 .find(|(id, _)| *id == storm_id)
-                            {
-                                entry.1.push(product);
-                            } else {
-                                results.text_products.push((storm_id, vec![product]));
-                            }
-                        }
-                        PendingKind::Image { storm_id, index } => {
-                            let bytes = r;
-                            if !bytes.is_empty()
-                                && let Some(entry) = results
-                                    .image_products
-                                    .iter_mut()
-                                    .find(|(id, _)| *id == storm_id)
-                                && index < entry.1.len()
-                            {
-                                entry.1[index].data = Some(bytes);
-                            }
-                        }
-                        PendingKind::KmzWindProb { threshold_kt } => {
-                            match extract_kml_from_kmz(&r) {
-                                Ok(kml) => {
-                                    let contours = parse_wind_prob_kml(&kml, threshold_kt);
-                                    match threshold_kt {
-                                        34 => results.wind_probs_34kt = contours,
-                                        50 => results.wind_probs_50kt = contours,
-                                        64 => results.wind_probs_64kt = contours,
-                                        _ => {}
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("nhc: wind prob {threshold_kt}kt KMZ error: {e:#}");
-                                }
-                            }
-                        }
-                        PendingKind::KmzEarliestArrival => match extract_kml_from_kmz(&r) {
-                            Ok(kml) => {
-                                results.earliest_arrival = parse_arrival_kml(&kml);
-                            }
-                            Err(e) => {
-                                eprintln!("nhc: earliest arrival KMZ error: {e:#}");
-                            }
-                        },
-                        PendingKind::KmzMostLikelyArrival => match extract_kml_from_kmz(&r) {
-                            Ok(kml) => {
-                                results.most_likely_arrival = parse_arrival_kml(&kml);
-                            }
-                            Err(e) => {
-                                eprintln!("nhc: most likely arrival KMZ error: {e:#}");
-                            }
-                        },
-                        PendingKind::GisLayer { layer } => {
-                            let parsed =
-                                parse_gis_layer(std::str::from_utf8(&r).unwrap_or("")).ok();
-                            match layer {
-                                7 => gis_cone = parsed,
-                                6 => gis_track = parsed,
-                                5 => gis_points = parsed,
-                                8 => gis_ww = parsed,
-                                _ => {}
-                            }
+                            && index < entry.1.len()
+                        {
+                            entry.1[index].data = Some(r);
                         }
                     }
-                }
+                    PendingKind::KmzWindProb { threshold_kt } => match threshold_kt {
+                        34 => collector.kmz_wind_34 = RawKmzInput::Downloaded(r),
+                        50 => collector.kmz_wind_50 = RawKmzInput::Downloaded(r),
+                        64 => collector.kmz_wind_64 = RawKmzInput::Downloaded(r),
+                        _ => {}
+                    },
+                    PendingKind::KmzEarliestArrival => {
+                        collector.kmz_earliest = RawKmzInput::Downloaded(r);
+                    }
+                    PendingKind::KmzMostLikelyArrival => {
+                        collector.kmz_most_likely = RawKmzInput::Downloaded(r);
+                    }
+                    PendingKind::GisLayer { layer } => match layer {
+                        7 => collector.gis_cone = RawGisLayer::Raw(r),
+                        6 => collector.gis_track = RawGisLayer::Raw(r),
+                        5 => collector.gis_points = RawGisLayer::Raw(r),
+                        8 => collector.gis_ww = RawGisLayer::Raw(r),
+                        _ => {}
+                    },
+                },
                 NetPoll::Done(Err(e)) => {
                     // 404s are expected — not all products exist for every storm
                     // (e.g. Key Messages and Peak Surge are only for certain storms,
@@ -1820,29 +2233,39 @@ impl NhcFetchState {
                     if !e.contains("404") {
                         eprintln!("nhc: request {} failed: {e}", req.net_id);
                     }
+                    match req.kind {
+                        PendingKind::KmzWindProb { threshold_kt } => match threshold_kt {
+                            34 => collector.kmz_wind_34 = RawKmzInput::FetchFailed(e),
+                            50 => collector.kmz_wind_50 = RawKmzInput::FetchFailed(e),
+                            64 => collector.kmz_wind_64 = RawKmzInput::FetchFailed(e),
+                            _ => {}
+                        },
+                        PendingKind::KmzEarliestArrival => {
+                            collector.kmz_earliest = RawKmzInput::FetchFailed(e);
+                        }
+                        PendingKind::KmzMostLikelyArrival => {
+                            collector.kmz_most_likely = RawKmzInput::FetchFailed(e);
+                        }
+                        PendingKind::GisLayer { layer } => match layer {
+                            7 => collector.gis_cone = RawGisLayer::Failed,
+                            6 => collector.gis_track = RawGisLayer::Failed,
+                            5 => collector.gis_points = RawGisLayer::Failed,
+                            8 => collector.gis_ww = RawGisLayer::Failed,
+                            _ => {}
+                        },
+                        PendingKind::TextProduct { .. } | PendingKind::Image { .. } => {}
+                    }
                 }
             }
         }
 
         if still_pending.is_empty() {
-            // All done — assemble GIS storms and complete.
-            results.gis_storms = parse_gis_storms(
-                gis_cone.as_ref(),
-                gis_track.as_ref(),
-                gis_points.as_ref(),
-                gis_ww.as_ref(),
-            );
-            self.phase = NhcFetchPhase::Complete(results);
+            self.phase = NhcFetchPhase::AwaitingPhase2;
+            Some(Ok(NhcPoll::Phase2(Box::new(collector.into_input()))))
         } else {
-            self.phase = NhcFetchPhase::Phase2 {
-                metas: _metas,
-                pending: still_pending,
-                results,
-                gis_cone,
-                gis_track,
-                gis_points,
-                gis_ww,
-            };
+            collector.pending = still_pending;
+            self.phase = NhcFetchPhase::Phase2(Box::new(collector));
+            None
         }
     }
 }
@@ -1895,7 +2318,7 @@ pub fn watch_warning_color(ww_type: &str) -> [u8; 4] {
 mod tests {
     use super::*;
 
-    fn build_kmz(entry_name: &str, content: &[u8]) -> Vec<u8> {
+    pub(super) fn build_kmz(entry_name: &str, content: &[u8]) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut buf);
@@ -3027,13 +3450,11 @@ mod transport_tests {
         );
         assert!(matches!(net.poll("nhc-gis-5"), NetPoll::Pending));
         assert!(state.poll_with(&mut net).is_none());
-        if let NhcFetchPhase::Phase2 {
-            pending, gis_cone, ..
-        } = &state.phase
-        {
-            assert!(gis_cone.is_some());
-            assert!(!pending.iter().any(|p| p.net_id == "nhc-gis-7"));
-            assert!(pending.iter().any(|p| p.net_id == "nhc-gis-6"));
+        if let NhcFetchPhase::Phase2(collector) = &state.phase {
+            assert!(matches!(collector.gis_cone, RawGisLayer::Raw(_)));
+            assert!(matches!(collector.gis_track, RawGisLayer::Failed));
+            assert!(!collector.pending.iter().any(|p| p.net_id == "nhc-gis-7"));
+            assert!(collector.pending.iter().any(|p| p.net_id == "nhc-gis-6"));
         } else {
             panic!("expected phase 2");
         }
@@ -3064,8 +3485,11 @@ mod transport_tests {
                     .collect::<Vec<_>>(),
                 vec![&(id.to_string(), url.to_string())]
             );
-            if let NhcFetchPhase::Phase2 { pending, .. } = &state.phase {
-                assert_eq!(pending.iter().filter(|p| p.net_id == id).count(), 1);
+            if let NhcFetchPhase::Phase2(collector) = &state.phase {
+                assert_eq!(
+                    collector.pending.iter().filter(|p| p.net_id == id).count(),
+                    1
+                );
             } else {
                 panic!("expected phase 2");
             }
@@ -3085,22 +3509,244 @@ mod transport_tests {
     }
 
     #[test]
-    fn phase_two_survives_terminal_abandon_and_completes() {
+    fn phase_two_emits_background_handoff_and_abandon_cancels_pending() {
         let mut net = FakeNet::default();
         let mut state = NhcFetchState::new();
         metadata(&mut state, &mut net);
         state.accept_metadata_with(&mut net, vec![], None, None, None, None);
         assert!(state.is_fetching());
-        assert!(!state.abandon_cycle_quietly_with(&mut net));
         assert!(state.poll_with(&mut net).is_none());
         for id in phase_one_net_ids().iter().skip(1) {
             net.respond(id, NetPoll::Done(Ok(br#"{"features":[]}"#.to_vec())));
         }
-        assert!(state.poll_with(&mut net).is_none());
-        assert!(!state.abandon_cycle_quietly_with(&mut net));
         assert!(matches!(
             state.poll_with(&mut net),
-            Some(Ok(NhcPoll::Complete(_)))
+            Some(Ok(NhcPoll::Phase2(_)))
         ));
+        assert!(state.is_fetching());
+        assert!(state.abandon_cycle_quietly_with(&mut net));
+        assert!(!state.is_fetching());
+
+        // Abandoning while Phase2 still has pending network requests cancels them.
+        metadata(&mut state, &mut net);
+        state.accept_metadata_with(&mut net, vec![], None, None, None, None);
+        let cancelled_before = net.cancelled.len();
+        assert!(state.abandon_cycle_quietly_with(&mut net));
+        assert!(!state.is_fetching());
+        assert_eq!(net.cancelled.len(), cancelled_before + 4);
+    }
+
+    fn storm_meta(id: &str, bin: &str) -> StormMeta {
+        StormMeta {
+            id: id.to_string(),
+            name: "Test".to_string(),
+            classification: "HU".to_string(),
+            intensity_kt: 100,
+            pressure_mb: 970,
+            lat: 25.0,
+            lon: -80.0,
+            movement_dir_deg: None,
+            movement_speed_kt: None,
+            last_update: String::new(),
+            bin_number: bin.to_string(),
+            advisory_num: "1".to_string(),
+            graphics_url: String::new(),
+            graphics_issuance: String::new(),
+            earliest_arrival_kmz: String::new(),
+            most_likely_arrival_kmz: String::new(),
+            wind_probs_34kt_kmz: String::new(),
+            wind_probs_50kt_kmz: String::new(),
+            wind_probs_64kt_kmz: String::new(),
+        }
+    }
+
+    fn empty_phase2_input(metas: Vec<StormMeta>) -> NhcPhase2Input {
+        NhcPhase2Input {
+            metas,
+            image_products: Vec::new(),
+            text_products: Vec::new(),
+            gis_cone: RawGisLayer::Failed,
+            gis_track: RawGisLayer::Failed,
+            gis_points: RawGisLayer::Failed,
+            gis_ww: RawGisLayer::Failed,
+            kmz_wind_34: RawKmzInput::NotRequested,
+            kmz_wind_50: RawKmzInput::NotRequested,
+            kmz_wind_64: RawKmzInput::NotRequested,
+            kmz_earliest: RawKmzInput::NotRequested,
+            kmz_most_likely: RawKmzInput::NotRequested,
+        }
+    }
+
+    #[test]
+    fn phase2_distinguishes_valid_empty_product_from_incomplete_prefix() {
+        // Reuse inline namespace/CDATA + open/closed contour fixture and truncation/DOCTYPE/depth fixtures.
+        let valid_kml = r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+            <Placemark><name><![CDATA[5-10%]]></name><MultiGeometry>
+                <LineString><coordinates>-80,25 -81,26</coordinates></LineString>
+                <Polygon><outerBoundaryIs><LinearRing><coordinates>-80,25 -81,26 -82,27 -80,25</coordinates></LinearRing></outerBoundaryIs></Polygon>
+            </MultiGeometry></Placemark>
+        </Document></kml>"#;
+        let valid_empty_kml =
+            r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document></Document></kml>"#;
+        let pm = "<Placemark><name>Mon 8 AM</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
+        let truncated_kml = format!("<kml>{pm}{pm}<Placemark><LineString><coordinates>-80,");
+        // Unchecked parser yields a 2-contour prefix on truncation; checked parser must reject it.
+        assert_eq!(parse_arrival_kml(&truncated_kml).len(), 2);
+        assert!(parse_arrival_kml_checked(&truncated_kml).is_err());
+        assert!(parse_arrival_kml_checked(&format!("<!DOCTYPE kml><kml>{pm}</kml>")).is_err());
+        let deep_kml = format!(
+            "<kml xmlns:f=\"urn:f\">{pm}{}{}{pm}</kml>",
+            "<f:x>".repeat(130),
+            "</f:x>".repeat(130)
+        );
+        assert!(parse_arrival_kml_checked(&deep_kml).is_err());
+        assert_eq!(parse_arrival_kml_checked(valid_empty_kml).unwrap().len(), 0);
+
+        let oversized = vec![b'x'; (MAX_KML_BYTES + 1) as usize];
+        let mut input = empty_phase2_input(vec![storm_meta("al022026", "AT2")]);
+        input.kmz_wind_34 =
+            RawKmzInput::Downloaded(tests::build_kmz("34kt.kml", valid_kml.as_bytes()));
+        input.kmz_wind_50 =
+            RawKmzInput::Downloaded(tests::build_kmz("50kt.kml", valid_empty_kml.as_bytes()));
+        input.kmz_wind_64 = RawKmzInput::Downloaded(tests::build_kmz("64kt.kml", &oversized));
+        input.kmz_earliest =
+            RawKmzInput::Downloaded(tests::build_kmz("earliest.kml", truncated_kml.as_bytes()));
+        input.kmz_most_likely =
+            RawKmzInput::Downloaded(tests::build_kmz("likely.kml", valid_empty_kml.as_bytes()));
+
+        let out = parse_phase2(input);
+        match &out.wind_probs_34kt {
+            LayerUpdate::Parsed(c) => {
+                assert_eq!(c.len(), 1);
+                assert!(!c[0].paths[0].closed);
+                assert!(c[0].paths[1].closed);
+            }
+            other => panic!("expected Parsed 34kt, got {other:?}"),
+        }
+        assert_eq!(out.wind_probs_50kt, LayerUpdate::Parsed(Vec::new()));
+        assert!(matches!(out.wind_probs_64kt, LayerUpdate::Failed(_)));
+        assert!(matches!(out.earliest_arrival, LayerUpdate::Failed(_)));
+        assert_eq!(out.most_likely_arrival, LayerUpdate::Parsed(Vec::new()));
+
+        let prev = NhcBundle {
+            metas: vec![storm_meta("al022026", "AT2")],
+            wind_probs_50kt: vec![WindProbContour {
+                label: "old-50".into(),
+                prob_low: 10,
+                prob_high: 20,
+                threshold_kt: 50,
+                paths: Vec::new(),
+            }],
+            wind_probs_64kt: vec![WindProbContour {
+                label: "old-64".into(),
+                prob_low: 10,
+                prob_high: 20,
+                threshold_kt: 64,
+                paths: Vec::new(),
+            }],
+            earliest_arrival: vec![ArrivalTimeContour {
+                label: "old-earliest".into(),
+                paths: Vec::new(),
+            }],
+            most_likely_arrival: vec![ArrivalTimeContour {
+                label: "old-likely".into(),
+                paths: Vec::new(),
+            }],
+            ..NhcBundle::default()
+        };
+
+        let merged = merge_phase2_bundle(out, Some(&prev));
+        assert_eq!(merged.wind_probs_34kt.len(), 1);
+        assert!(
+            merged.wind_probs_50kt.is_empty(),
+            "valid empty 50kt product must clear stale contours"
+        );
+        assert_eq!(
+            merged.wind_probs_64kt.len(),
+            1,
+            "oversized 64kt KMZ must retain compatible last-good contours"
+        );
+        assert_eq!(
+            merged.earliest_arrival.len(),
+            1,
+            "truncated arrival KML must retain compatible last-good contours"
+        );
+        assert!(
+            merged.most_likely_arrival.is_empty(),
+            "valid empty arrival product must clear stale contours"
+        );
+    }
+
+    #[test]
+    fn phase2_incomplete_input_preserves_eligible_layers_and_rejects_incompatible_retention() {
+        let track_json = br#"{"features":[{"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2","idp_filedate":2000},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]}"#;
+        let points_json = br#"{"features":[{"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2","datelbl":"8 AM"},"geometry":{"type":"Point","coordinates":[-80,10]}}]}"#;
+        let ww_json = br#"{"features":[{"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2","tcww":"HW"},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]}"#;
+
+        let mut input = empty_phase2_input(vec![storm_meta("al152026", "AT2")]);
+        input.gis_cone = RawGisLayer::Raw(b"{corrupt".to_vec());
+        input.gis_track = RawGisLayer::Raw(track_json.to_vec());
+        input.gis_points = RawGisLayer::Raw(points_json.to_vec());
+        input.gis_ww = RawGisLayer::Raw(ww_json.to_vec());
+
+        let out = parse_phase2(input);
+        assert!(out.gis_status.cone_failed);
+        assert!(!out.gis_status.track_failed);
+        assert_eq!(out.gis_storms.len(), 1);
+        assert!(!out.gis_storms[0].track.is_empty());
+        assert_eq!(out.gis_storms[0].points.len(), 1);
+        assert_eq!(out.gis_storms[0].watches_warnings.len(), 1);
+
+        let prev = NhcBundle {
+            metas: vec![storm_meta("al152026", "AT2")],
+            gis_storms: vec![StormGis {
+                name: "Nadine".into(),
+                storm_type: "HU".into(),
+                basin: "AL".into(),
+                bin_number: "AT2".into(),
+                advisory_num: "1".into(),
+                advisory_date: String::new(),
+                idp_filedate_ms: Some(1000),
+                track_identity: Some(GisTrackIdentity {
+                    basin: "AL".into(),
+                    storm_num: 15,
+                    idp_filedate_ms: Some(1000),
+                    bin_number: "AT2".into(),
+                    name: "Nadine".into(),
+                }),
+                cone: vec![vec![(10.0, -80.0), (11.0, -81.0), (10.0, -80.0)]],
+                track: vec![vec![(9.0, -79.0), (10.0, -80.0)]],
+                points: Vec::new(),
+                watches_warnings: Vec::new(),
+            }],
+            ..NhcBundle::default()
+        };
+
+        let merged = merge_phase2_bundle(out, Some(&prev));
+        assert_eq!(
+            merged.gis_storms[0].cone.len(),
+            1,
+            "failed cone layer retains compatible previous cone"
+        );
+        assert_eq!(
+            merged.gis_storms[0].track,
+            vec![vec![(10.0, -80.0), (11.0, -81.0)]],
+            "eligible track layer updates even when cone failed"
+        );
+
+        // Incompatible storm ID must not retain contours from an older storm.
+        let mut other_input = empty_phase2_input(vec![storm_meta("ep042026", "EP4")]);
+        other_input.kmz_earliest = RawKmzInput::FetchFailed("503".into());
+        let other_out = parse_phase2(other_input);
+        let prev_with_arrival = NhcBundle {
+            metas: vec![storm_meta("al152026", "AT2")],
+            earliest_arrival: vec![ArrivalTimeContour {
+                label: "old".into(),
+                paths: Vec::new(),
+            }],
+            ..NhcBundle::default()
+        };
+        let incompatible = merge_phase2_bundle(other_out, Some(&prev_with_arrival));
+        assert!(incompatible.earliest_arrival.is_empty());
     }
 }
