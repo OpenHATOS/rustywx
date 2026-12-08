@@ -142,6 +142,10 @@ jobs:
           fi
           source_sha=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
           [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || { echo "source is not a full SHA" >&2; exit 1; }
+          if ! git merge-base --is-ancestor "$source_sha" "$HELPER_SHA"; then
+            echo "::error::Release source $source_sha for $tag is not an ancestor of $HELPER_SHA" >&2
+            exit 1
+          fi
           pkg_version=$(git show "$source_sha:app/Cargo.toml" | awk -F '"' '/^version = / { print $2; exit }')
           man_version=$(git show "$source_sha:.release-please-manifest.json" | awk -F '"' '/"app"/ { print $4; exit }')
           test "$pkg_version" = "$version"
@@ -176,7 +180,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ needs.resolve.outputs.helper_sha }}
+          ref: ${{ github.sha }}
           path: helper
           persist-credentials: false
       - name: Confirm checkouts are the locked commits
@@ -217,11 +221,8 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-        with:
-          lookup-only: true  # release builds never restore a shared cache (cache poisoning)
-          workspaces: source
-          key: release-x86_64-unknown-linux-gnu
+      # Release builds run cold (no rust-cache): even lookup-only: true runs the
+      # post-job save step, so a shared cache could be poisoned or leak into a release.
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
@@ -310,7 +311,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ needs.resolve.outputs.helper_sha }}
+          ref: ${{ github.sha }}
           path: helper
           persist-credentials: false
       - name: Confirm checkouts are the locked commits
@@ -351,11 +352,8 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-        with:
-          lookup-only: true  # release builds never restore a shared cache (cache poisoning)
-          workspaces: source
-          key: release-aarch64-unknown-linux-gnu
+      # Release builds run cold (no rust-cache): even lookup-only: true runs the
+      # post-job save step, so a shared cache could be poisoned or leak into a release.
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
@@ -443,7 +441,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ needs.resolve.outputs.helper_sha }}
+          ref: ${{ github.sha }}
           path: helper
           persist-credentials: false
       - name: Confirm checkouts are the locked commits
@@ -542,7 +540,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ needs.resolve.outputs.helper_sha }}
+          ref: ${{ github.sha }}
           path: helper
           persist-credentials: false
       - name: Confirm checkouts are the locked commits
@@ -651,7 +649,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ needs.resolve.outputs.helper_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Record needs
         env:
@@ -770,7 +768,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ needs.resolve.outputs.helper_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Fetch authenticated release and Linux package artifacts
         env:
@@ -889,7 +887,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
-          ref: ${{ needs.resolve.outputs.helper_sha }}
+          ref: ${{ github.sha }}
           path: helper
           persist-credentials: false
       - name: Confirm checkouts are the locked commits
@@ -927,11 +925,8 @@ jobs:
         if: steps.index.outputs.action == 'publish'
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-        if: steps.index.outputs.action == 'publish'
-        with:
-          lookup-only: true  # release builds never restore a shared cache (cache poisoning)
-          workspaces: source
+      # Release builds run cold (no rust-cache): even lookup-only: true runs the
+      # post-job save step, so a shared cache could be poisoned or leak into a release.
       - name: Check the committed lock is current
         if: steps.index.outputs.action == 'publish'
         shell: bash

@@ -83,6 +83,34 @@ for job_name in ("recovery", "resolve"):
     ]
     assert guard_idx is not None and checkout_indices and guard_idx < min(checkout_indices)
 ')"
+t "release-please runs cold without rust-cache or actions/cache" \
+  "$(py_file "$legacy" '
+for j in jobs.values():
+    for s in j.get("steps", []):
+        uses = str(s.get("uses", ""))
+        assert not uses.startswith(("Swatinem/rust-cache", "actions/cache"))
+')"
+t "release-please checks out helpers at github.sha and enforces main ancestry in resolve" \
+  "$(py_file "$legacy" '
+resolve_steps = jobs["resolve"]["steps"]
+resolve_co = next(s for s in resolve_steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+assert resolve_co["with"]["ref"] == "$" + "{{ github.sha }}"
+assert resolve_co["with"]["fetch-depth"] == 0
+assert resolve_co["with"]["persist-credentials"] is False
+resolve_run = next(s["run"] for s in resolve_steps if s.get("id") == "resolve")
+guard = "git merge-base --is-ancestor \"$source_sha\" \"$HELPER_SHA\""
+assert guard in resolve_run
+assert resolve_run.index(guard) < resolve_run.index(">> \"$GITHUB_OUTPUT\"")
+for job_name, job in jobs.items():
+    if not job_name.startswith(("build-", "publish-", "gate")):
+        continue
+    for s in job["steps"]:
+        if str(s.get("uses", "")).startswith("actions/checkout@"):
+            with_ = s["with"]
+            assert with_["persist-credentials"] is False
+            expected = "needs.resolve.outputs.source_sha" if with_.get("path") == "source" else "github.sha"
+            assert with_["ref"] == "$" + "{{ " + expected + " }}"
+')"
 t "release-please overwrite_assets dispatch input defaults to false" \
   "$(py_file "$legacy" '
 inp = on["workflow_dispatch"]["inputs"]["overwrite_assets"]
