@@ -9,11 +9,16 @@
 # The binary, README, LICENSE and assets come from SOURCE_ROOT, a separate
 # checkout of the commit being rehearsed; it defaults to this checkout.
 #
-# Usage: [SOURCE_ROOT=DIR] release-package-linux.sh ARCH TARGET VERSION OUTDIR   (ARCH: x86_64|aarch64)
+# Usage: [SOURCE_ROOT=DIR] [RELEASE_SIGN_MODE=rehearsal|production] release-package-linux.sh ARCH TARGET VERSION OUTDIR   (ARCH: x86_64|aarch64)
 set -euo pipefail
 
 [[ $# == 4 ]] || { echo 'usage: release-package-linux.sh ARCH TARGET VERSION OUTDIR' >&2; exit 2; }
 arch=$1 target=$2 version=$3 outdir=$4
+sign_mode=${RELEASE_SIGN_MODE:-rehearsal}
+case "$sign_mode" in
+  rehearsal|production) ;;
+  *) echo "unsupported RELEASE_SIGN_MODE: $sign_mode" >&2; exit 2 ;;
+esac
 case "$arch" in
   x86_64)
     linuxdeploy_sha=c86d6540f1df31061f02f539a2d3445f8d7f85cc3994eee1e74cd1ac97b76df0
@@ -51,16 +56,31 @@ GNUPGHOME=$(mktemp -d)
 chmod 700 "$GNUPGHOME"
 stage_root=$(mktemp -d)
 trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$stage_root"' EXIT
-passphrase=$(openssl rand -hex 24)
-gpg --batch --pinentry-mode loopback --passphrase "$passphrase" \
-  --quick-gen-key 'rustywx-rehearsal <rehearsal@invalid>' rsa3072 sign never
-fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')
-[[ $fingerprint =~ ^[0-9A-F]{40}$ ]]
-gpg --batch --armor --export "$fingerprint" >"$outdir/rehearsal-pubkey-$arch.asc"
+if [[ $sign_mode == production ]]; then
+  : "${APPIMAGE_GPG_PRIVATE_KEY:?APPIMAGE_GPG_PRIVATE_KEY is required in production mode}"
+  : "${APPIMAGE_GPG_PASSPHRASE:?APPIMAGE_GPG_PASSPHRASE is required in production mode}"
+  passphrase=$APPIMAGE_GPG_PASSPHRASE
+  printf '%s' "$APPIMAGE_GPG_PRIVATE_KEY" | gpg --batch --import
+  fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')
+  [[ $fingerprint =~ ^[0-9A-F]{40}$ ]]
+  if [[ -n ${APPIMAGE_GPG_FINGERPRINT:-} ]]; then
+    [[ ${fingerprint^^} == "${APPIMAGE_GPG_FINGERPRINT^^}" ]] || {
+      echo "imported key fingerprint $fingerprint does not match APPIMAGE_GPG_FINGERPRINT" >&2; exit 1;
+    }
+  fi
+else
+  passphrase=$(openssl rand -hex 24)
+  gpg --batch --pinentry-mode loopback --passphrase "$passphrase" \
+    --quick-gen-key 'rustywx-rehearsal <rehearsal@invalid>' rsa3072 sign never
+  fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')
+  [[ $fingerprint =~ ^[0-9A-F]{40}$ ]]
+  gpg --batch --armor --export "$fingerprint" >"$outdir/rehearsal-pubkey-$arch.asc"
+fi
 
 APPIMAGE_GPG_KEY_ID=$fingerprint APPIMAGETOOL_SIGN_PASSPHRASE=$passphrase \
 LINUXDEPLOY="$PWD/.tools/linuxdeploy" APPIMAGETOOL="$PWD/.tools/appimagetool" \
   packaging/appimage/build-appimage.sh \
+    --source-root "$source_root" \
     --binary "$binary" --icon-file "$source_root/app/assets/icon/rustywx.svg" --version "$version" --arch "$arch" \
     --runtime-file .tools/runtime --output "$outdir/appimage"
 image="$outdir/appimage/rustywx-$version-$arch.AppImage"
