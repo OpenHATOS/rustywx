@@ -99,7 +99,9 @@ assert resolve_co["with"]["fetch-depth"] == 0
 assert resolve_co["with"]["persist-credentials"] is False
 resolve_run = next(s["run"] for s in resolve_steps if s.get("id") == "resolve")
 guard = "git merge-base --is-ancestor \"$source_sha\" \"$HELPER_SHA\""
-assert guard in resolve_run
+lines = [l.strip() for l in resolve_run.splitlines()]
+gi = lines.index("if ! " + guard + "; then")  # live, uncommented guard
+assert "exit 1" in lines[gi + 1:gi + 4] and "fi" in lines[gi + 1:gi + 5]
 assert resolve_run.index(guard) < resolve_run.index(">> \"$GITHUB_OUTPUT\"")
 for job_name, job in jobs.items():
     if not job_name.startswith(("build-", "publish-", "gate")):

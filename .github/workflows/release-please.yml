@@ -221,8 +221,9 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
-      # Release builds run cold (no rust-cache): even lookup-only: true runs the
-      # post-job save step, so a shared cache could be poisoned or leak into a release.
+      # Release builds run cold: no rust-cache (even lookup-only: true still runs
+      # the post-job save). This removes the action's cache calls; it does not
+      # deny the runner's cache access (see docs/release-production.md, Known gaps).
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
@@ -352,8 +353,9 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-unknown-linux-gnu
-      # Release builds run cold (no rust-cache): even lookup-only: true runs the
-      # post-job save step, so a shared cache could be poisoned or leak into a release.
+      # Release builds run cold: no rust-cache (even lookup-only: true still runs
+      # the post-job save). This removes the action's cache calls; it does not
+      # deny the runner's cache access (see docs/release-production.md, Known gaps).
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
@@ -456,8 +458,8 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
-      # No rust-cache here: release builds of an untrusted ref run cold so a
-      # poisoned cache can never reach a published binary (CodeQL cache-poisoning).
+      # No rust-cache here: release builds run cold. This removes the action's
+      # cache calls; it does not deny the runner's cache access (see Known gaps).
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
@@ -555,8 +557,8 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
-      # No rust-cache here: release builds of an untrusted ref run cold so a
-      # poisoned cache can never reach a published binary (CodeQL cache-poisoning).
+      # No rust-cache here: release builds run cold. This removes the action's
+      # cache calls; it does not deny the runner's cache access (see Known gaps).
       - name: Check the committed lock is current
         shell: bash
         working-directory: source
@@ -925,8 +927,9 @@ jobs:
         if: steps.index.outputs.action == 'publish'
         with:
           toolchain: stable
-      # Release builds run cold (no rust-cache): even lookup-only: true runs the
-      # post-job save step, so a shared cache could be poisoned or leak into a release.
+      # Release builds run cold: no rust-cache (even lookup-only: true still runs
+      # the post-job save). This removes the action's cache calls; it does not
+      # deny the runner's cache access (see docs/release-production.md, Known gaps).
       - name: Check the committed lock is current
         if: steps.index.outputs.action == 'publish'
         shell: bash
