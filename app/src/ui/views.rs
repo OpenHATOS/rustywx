@@ -921,11 +921,13 @@ fn view_tilt_dropdown_overlay<'a>(state: &'a AppState, font: Font) -> Element<'a
 
 fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Message> {
     let s = &state.settings;
+    let rendered_controls = std::cell::Cell::new(0usize);
     let settings_btn = |label: Element<'a, Message>,
                         active: bool,
                         focus_target: SettingsFocus,
                         on_press: Message|
      -> Element<'a, Message> {
+        rendered_controls.set(rendered_controls.get() + 1);
         let focused = state.settings_focus == Some(focus_target);
         button(label)
             .padding([4, 8])
@@ -1207,10 +1209,16 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
     .spacing(8)
     .width(Length::Fixed(480.0));
 
-    let modal = container(scrollable(body).height(Length::Shrink))
-        .padding(16)
-        .max_height(560.0)
-        .style(glass_panel::glass_style);
+    debug_assert_eq!(rendered_controls.get() + 1, SettingsFocus::ALL.len());
+
+    let modal = container(
+        scrollable(body)
+            .id(settings_widget::scrollable_id())
+            .height(Length::Shrink),
+    )
+    .padding(16)
+    .max_height(560.0)
+    .style(glass_panel::glass_style);
 
     opaque(
         container(modal)

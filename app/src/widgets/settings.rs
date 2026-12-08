@@ -9,6 +9,11 @@ pub fn location_input_id() -> Id {
     Id::new("settings-location-input")
 }
 
+/// Widget ID for the Settings modal's `scrollable` container.
+pub fn scrollable_id() -> Id {
+    Id::new("settings-modal-scrollable")
+}
+
 /// Sentinel ID used with `iced::widget::operation::focus` to clear focus from
 /// any active `Focusable` text input when focus moves to a Settings button or
 /// when the modal closes.
@@ -90,6 +95,46 @@ impl SettingsFocus {
 
     pub const FIRST: SettingsFocus = Self::Close;
     pub const LAST: SettingsFocus = Self::UseCurrentSite;
+    /// Number of rows inside `view_settings_modal` (0-indexed `0..22`).
+    pub const ROW_COUNT: usize = 22;
+
+    /// Zero-based row index of this control inside `view_settings_modal`.
+    pub fn row_index(self) -> usize {
+        match self {
+            Self::Close => 0,
+            Self::ShowBorders => 1,
+            Self::ShowWatches => 2,
+            Self::ShowWarnings => 3,
+            Self::ShowNhc => 4,
+            Self::SpaghettiModelTracks => 5,
+            Self::SweepLine => 6,
+            Self::RangeRings => 7,
+            Self::DyslexicFont => 8,
+            Self::Animation => 9,
+            Self::TdbzKernel => 10,
+            Self::CcGateToggle | Self::CcGateDec | Self::CcGateInc => 11,
+            Self::ReflFloorToggle | Self::ReflFloorDec | Self::ReflFloorInc => 12,
+            Self::VelSdToggle | Self::VelSdDec | Self::VelSdInc => 13,
+            Self::VelDealias => 14,
+            Self::NonmetFuzzyToggle | Self::NonmetFuzzyDec | Self::NonmetFuzzyInc => 15,
+            Self::ReflGapFill => 16,
+            Self::MultiScaleTexture => 17,
+            Self::SunSpikeRemoval => 18,
+            Self::MeltingLayerHint => 19,
+            Self::LocationInput | Self::DetectLocation => 20,
+            Self::UseCurrentSite => 21,
+        }
+    }
+
+    /// Relative vertical scroll offset (`0.0..=1.0`) for `snap_to` so the
+    /// focused control is scrolled into view inside the Settings modal.
+    pub fn scroll_offset(self) -> iced::widget::operation::RelativeOffset<Option<f32>> {
+        let denom = (Self::ROW_COUNT - 1) as f32;
+        iced::widget::operation::RelativeOffset {
+            x: None,
+            y: Some(self.row_index() as f32 / denom),
+        }
+    }
 
     /// Advance focus forward, wrapping from `LAST` to `FIRST`.
     pub fn next(self) -> Self {
@@ -194,5 +239,51 @@ mod tests {
             SettingsFocus::Close.activate_message(),
             Some(Message::CloseModal)
         ));
+    }
+
+    #[test]
+    fn focus_ring_entries_are_unique_and_row_offsets_monotonic() {
+        let mut seen = Vec::with_capacity(SettingsFocus::ALL.len());
+        let mut prev_row = 0;
+        for (idx, &item) in SettingsFocus::ALL.iter().enumerate() {
+            assert!(!seen.contains(&item), "duplicate SettingsFocus: {item:?}");
+            seen.push(item);
+
+            let row = item.row_index();
+            assert!(row < SettingsFocus::ROW_COUNT);
+            if idx == 0 {
+                assert_eq!(row, 0);
+            } else {
+                assert!(row >= prev_row, "{item:?} row {row} < prev {prev_row}");
+            }
+            prev_row = row;
+
+            let y = item.scroll_offset().y.expect("vertical scroll offset");
+            assert!((0.0..=1.0).contains(&y));
+        }
+        assert_eq!(prev_row, SettingsFocus::ROW_COUNT - 1);
+        assert_eq!(SettingsFocus::FIRST.scroll_offset().y, Some(0.0));
+        assert_eq!(SettingsFocus::LAST.scroll_offset().y, Some(1.0));
+
+        assert_eq!(
+            SettingsFocus::CcGateToggle.row_index(),
+            SettingsFocus::CcGateInc.row_index()
+        );
+        assert_eq!(
+            SettingsFocus::ReflFloorToggle.row_index(),
+            SettingsFocus::ReflFloorInc.row_index()
+        );
+        assert_eq!(
+            SettingsFocus::VelSdToggle.row_index(),
+            SettingsFocus::VelSdInc.row_index()
+        );
+        assert_eq!(
+            SettingsFocus::NonmetFuzzyToggle.row_index(),
+            SettingsFocus::NonmetFuzzyInc.row_index()
+        );
+        assert_eq!(
+            SettingsFocus::LocationInput.scroll_offset(),
+            SettingsFocus::DetectLocation.scroll_offset()
+        );
     }
 }
