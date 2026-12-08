@@ -1,0 +1,9 @@
+# Maintainers own everything by default. Workflows, release automation and
+# security policy changes always need a maintainer's review.
+*                         @kerryhatcher
+/.github/                 @kerryhatcher
+/release-please-config.json @kerryhatcher
+/scripts/                 @kerryhatcher
+/packaging/               @kerryhatcher
+/SECURITY.md              @kerryhatcher
+/deny.toml                @kerryhatcher
