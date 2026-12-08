@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-please-${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref }}
+  group: release-please-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.tag_name) || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -103,6 +103,10 @@ jobs:
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       helper_sha: ${{ steps.resolve.outputs.helper_sha }}
     steps:
+      - name: Require main branch
+        run: |
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::release-please runs only from refs/heads/main (got $GITHUB_REF)"; exit 1; }
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
           ref: ${{ github.sha }}
@@ -118,7 +122,6 @@ jobs:
           RP_TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
-          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::release-please runs only from refs/heads/main (got $GITHUB_REF)"; exit 1; }
           [[ $HELPER_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "helper is not a full SHA" >&2; exit 1; }
           test "$(git rev-parse HEAD)" = "$HELPER_SHA"
           for f in scripts/release-gate.sh scripts/fetch-artifact.sh scripts/release-package-linux.sh \
@@ -838,18 +841,24 @@ jobs:
             gh release upload "$TAG" "${files[@]}" --clobber
           else
             existing=$(jq -r '.[0].assets[]?.name' <<<"$match")
-            conflicts=()
+            missing=()
+            skipped=()
             for f in "${files[@]}"; do
               base=$(basename "$f")
               if grep -Fxq -- "$base" <<<"$existing"; then
-                conflicts+=("$base")
+                skipped+=("$base")
+              else
+                missing+=("$f")
               fi
             done
-            if [ "${#conflicts[@]}" -gt 0 ]; then
-              echo "::error::release $TAG is already published and already has assets (${conflicts[*]}); rerun with overwrite_assets=true to replace them" >&2
-              exit 1
+            if [ "${#skipped[@]}" -gt 0 ]; then
+              echo "::notice::release $TAG is already published; skipping existing assets (${skipped[*]})"
             fi
-            gh release upload "$TAG" "${files[@]}"
+            if [ "${#missing[@]}" -gt 0 ]; then
+              gh release upload "$TAG" "${missing[@]}"
+            else
+              echo "::notice::release $TAG already has all expected assets; nothing to upload"
+            fi
           fi
 
   # Publish to crates.io once, after all target builds, the gate, and the GitHub release succeed.
@@ -858,7 +867,7 @@ jobs:
     needs: [resolve, gate, publish-release]
     if: ${{ needs.gate.result == 'success' && needs.gate.outputs.pass == 'true' && needs.publish-release.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     concurrency:
       group: release-crate-${{ needs.resolve.outputs.tag }}
       cancel-in-progress: false

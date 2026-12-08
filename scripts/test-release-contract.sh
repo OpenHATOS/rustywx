@@ -70,11 +70,18 @@ $1
 PY
 }
 py() { py_file "$insp" "$1"; }
-t "release-please restricts workflow_dispatch recovery and resolve to refs/heads/main" \
+t "release-please restricts workflow_dispatch recovery and resolve to refs/heads/main before checkout" \
   "$(py_file "$legacy" '
 for job_name in ("recovery", "resolve"):
-    runs = [s.get("run", "") for s in jobs[job_name]["steps"]]
-    assert any("GITHUB_REF == refs/heads/main" in r for r in runs)
+    steps = jobs[job_name]["steps"]
+    guard_idx = next(
+        (i for i, s in enumerate(steps) if "GITHUB_REF == refs/heads/main" in s.get("run", "")),
+        None,
+    )
+    checkout_indices = [
+        i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert guard_idx is not None and checkout_indices and guard_idx < min(checkout_indices)
 ')"
 t "release-please overwrite_assets dispatch input defaults to false" \
   "$(py_file "$legacy" '
