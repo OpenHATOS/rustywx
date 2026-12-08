@@ -123,6 +123,8 @@ pub enum Message {
     LocationInputChanged(String),
     SubmitLocationInput,
     DetectLocation,
+    SettingsPointerPressed,
+    LocationInputFocusChanged(bool),
 
     // Forecast view
     ForecastSearchChanged(String),

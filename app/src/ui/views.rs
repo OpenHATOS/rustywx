@@ -11,11 +11,12 @@ use crate::ui::scope_canvas::ScopeCanvas;
 use crate::ui::theme;
 use crate::widgets::dropdown::DropdownOption;
 use crate::widgets::glass_panel;
+use crate::widgets::settings::{self as settings_widget, SettingsFocus};
 use crate::widgets::shortcuts::SHORTCUT_SECTIONS;
 use crate::widgets::{SYMBOL_FONT, nf};
 use iced::widget::{
-    Space, button, canvas, column, container, image, mouse_area, row, scrollable, stack, text,
-    text_input,
+    Space, button, canvas, column, container, image, mouse_area, opaque, row, scrollable, stack,
+    text, text_input,
 };
 use iced::{Alignment, Color, Element, Font, Length};
 
@@ -920,16 +921,34 @@ fn view_tilt_dropdown_overlay<'a>(state: &'a AppState, font: Font) -> Element<'a
 
 fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Message> {
     let s = &state.settings;
-    let toggle_row = |label: &'a str, val: bool, msg: SettingsMsg| {
+    let rendered_controls = std::cell::Cell::new(0usize);
+    let settings_btn = |label: Element<'a, Message>,
+                        active: bool,
+                        focus_target: SettingsFocus,
+                        on_press: Message|
+     -> Element<'a, Message> {
+        rendered_controls.set(rendered_controls.get() + 1);
+        let focused = state.settings_focus == Some(focus_target);
+        button(label)
+            .padding([4, 8])
+            .style(theme::chip_button_style_focused(active, focused))
+            .on_press(on_press)
+            .into()
+    };
+    let toggle_row = |label: &'a str, val: bool, focus_target: SettingsFocus, msg: SettingsMsg| {
         row![
             text(label)
                 .font(font)
                 .size(12)
                 .color(glass_panel::TEXT_MUTED)
                 .width(Length::Fixed(200.0)),
-            chip_btn(
-                text(if val { "On" } else { "Off" }).font(font).size(11),
+            settings_btn(
+                text(if val { "On" } else { "Off" })
+                    .font(font)
+                    .size(11)
+                    .into(),
                 val,
+                focus_target,
                 Message::Settings(msg),
             ),
         ]
@@ -939,6 +958,9 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
     let stepper_row = |label: &'a str,
                        enabled: bool,
                        val_txt: String,
+                       toggle_focus: SettingsFocus,
+                       dec_focus: SettingsFocus,
+                       inc_focus: SettingsFocus,
                        toggle: SettingsMsg,
                        dec: SettingsMsg,
                        inc: SettingsMsg| {
@@ -948,14 +970,28 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
                 .size(12)
                 .color(glass_panel::TEXT_MUTED)
                 .width(Length::Fixed(200.0)),
-            chip_btn(
-                text(if enabled { "On" } else { "Off" }).font(font).size(11),
+            settings_btn(
+                text(if enabled { "On" } else { "Off" })
+                    .font(font)
+                    .size(11)
+                    .into(),
                 enabled,
+                toggle_focus,
                 Message::Settings(toggle),
             ),
-            chip_btn(text("-").font(font).size(11), false, Message::Settings(dec)),
+            settings_btn(
+                text("-").font(font).size(11).into(),
+                false,
+                dec_focus,
+                Message::Settings(dec),
+            ),
             text(val_txt).font(font).size(12).width(Length::Fixed(48.0)),
-            chip_btn(text("+").font(font).size(11), false, Message::Settings(inc)),
+            settings_btn(
+                text("+").font(font).size(11).into(),
+                false,
+                inc_focus,
+                Message::Settings(inc),
+            ),
         ]
         .spacing(6)
         .align_y(Alignment::Center)
@@ -965,35 +1001,60 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
         row![
             text("Settings").font(font).size(16),
             Space::new().width(Length::Fill),
-            chip_btn(
-                icon_text(nf::CLOSE, 12.0, glass_panel::TEXT_PRIMARY),
+            settings_btn(
+                icon_text(nf::CLOSE, 12.0, glass_panel::TEXT_PRIMARY).into(),
                 false,
+                SettingsFocus::Close,
                 Message::CloseModal,
             ),
         ]
         .align_y(Alignment::Center),
-        toggle_row("Show borders", s.show_borders, SettingsMsg::ToggleBorders),
-        toggle_row("Show watches", s.show_watches, SettingsMsg::ToggleWatches),
+        toggle_row(
+            "Show borders",
+            s.show_borders,
+            SettingsFocus::ShowBorders,
+            SettingsMsg::ToggleBorders
+        ),
+        toggle_row(
+            "Show watches",
+            s.show_watches,
+            SettingsFocus::ShowWatches,
+            SettingsMsg::ToggleWatches
+        ),
         toggle_row(
             "Show warnings",
             s.show_warnings,
+            SettingsFocus::ShowWarnings,
             SettingsMsg::ToggleWarnings
         ),
-        toggle_row("Show NHC", s.show_nhc, SettingsMsg::ToggleNhc),
+        toggle_row(
+            "Show NHC",
+            s.show_nhc,
+            SettingsFocus::ShowNhc,
+            SettingsMsg::ToggleNhc
+        ),
         toggle_row(
             "Spaghetti model tracks",
             s.show_model_tracks,
+            SettingsFocus::SpaghettiModelTracks,
             SettingsMsg::ToggleModelTracks
         ),
-        toggle_row("Sweep line", s.show_sweep, SettingsMsg::ToggleSweep),
+        toggle_row(
+            "Sweep line",
+            s.show_sweep,
+            SettingsFocus::SweepLine,
+            SettingsMsg::ToggleSweep
+        ),
         toggle_row(
             "Range rings",
             s.show_scope_rings,
+            SettingsFocus::RangeRings,
             SettingsMsg::ToggleScopeRings
         ),
         toggle_row(
             "Dyslexic font",
             s.dyslexic_font,
+            SettingsFocus::DyslexicFont,
             SettingsMsg::ToggleDyslexicFont
         ),
         row![
@@ -1002,9 +1063,13 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
                 .size(12)
                 .color(glass_panel::TEXT_MUTED)
                 .width(Length::Fixed(200.0)),
-            chip_btn(
-                text(format!("{:?}", s.animation_level)).font(font).size(11),
+            settings_btn(
+                text(format!("{:?}", s.animation_level))
+                    .font(font)
+                    .size(11)
+                    .into(),
                 false,
+                SettingsFocus::Animation,
                 Message::Settings(SettingsMsg::CycleAnimation),
             ),
         ]
@@ -1016,9 +1081,13 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
                 .size(12)
                 .color(glass_panel::TEXT_MUTED)
                 .width(Length::Fixed(200.0)),
-            chip_btn(
-                text(format!("{:?}", s.tdbz_kernel)).font(font).size(11),
+            settings_btn(
+                text(format!("{:?}", s.tdbz_kernel))
+                    .font(font)
+                    .size(11)
+                    .into(),
                 false,
+                SettingsFocus::TdbzKernel,
                 Message::Settings(SettingsMsg::CycleTdbz),
             ),
         ]
@@ -1028,6 +1097,9 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
             "CC gate threshold",
             s.cc_gate_enabled,
             format!("{:.2}", s.cc_gate_threshold),
+            SettingsFocus::CcGateToggle,
+            SettingsFocus::CcGateDec,
+            SettingsFocus::CcGateInc,
             SettingsMsg::ToggleCcGate,
             SettingsMsg::AdjustCcGate(-0.02),
             SettingsMsg::AdjustCcGate(0.02),
@@ -1036,6 +1108,9 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
             "Reflectivity floor (dBZ)",
             s.refl_floor_enabled,
             format!("{:.0}", s.refl_floor_dbz),
+            SettingsFocus::ReflFloorToggle,
+            SettingsFocus::ReflFloorDec,
+            SettingsFocus::ReflFloorInc,
             SettingsMsg::ToggleReflFloor,
             SettingsMsg::AdjustReflFloor(-1.0),
             SettingsMsg::AdjustReflFloor(1.0),
@@ -1044,6 +1119,9 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
             "Velocity SD censor",
             s.vel_sd_censor_enabled,
             format!("{:.1}", s.vel_sd_threshold),
+            SettingsFocus::VelSdToggle,
+            SettingsFocus::VelSdDec,
+            SettingsFocus::VelSdInc,
             SettingsMsg::ToggleVelSd,
             SettingsMsg::AdjustVelSd(-0.5),
             SettingsMsg::AdjustVelSd(0.5),
@@ -1051,12 +1129,16 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
         toggle_row(
             "Velocity dealiasing",
             s.vel_dealias_enabled,
+            SettingsFocus::VelDealias,
             SettingsMsg::ToggleVelDealias
         ),
         stepper_row(
             "Fuzzy non-met classifier",
             s.nonmet_fuzzy_enabled,
             format!("{:.2}", s.nonmet_threshold),
+            SettingsFocus::NonmetFuzzyToggle,
+            SettingsFocus::NonmetFuzzyDec,
+            SettingsFocus::NonmetFuzzyInc,
             SettingsMsg::ToggleNonmetFuzzy,
             SettingsMsg::AdjustNonmetThreshold(-0.05),
             SettingsMsg::AdjustNonmetThreshold(0.05),
@@ -1064,21 +1146,25 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
         toggle_row(
             "Reflectivity gap fill",
             s.refl_gap_fill_enabled,
+            SettingsFocus::ReflGapFill,
             SettingsMsg::ToggleGapFill
         ),
         toggle_row(
             "Multi-scale texture",
             s.multi_scale_texture_enabled,
+            SettingsFocus::MultiScaleTexture,
             SettingsMsg::ToggleMultiScaleTexture
         ),
         toggle_row(
             "Sun-spike removal",
             s.sun_spike_removal_enabled,
+            SettingsFocus::SunSpikeRemoval,
             SettingsMsg::ToggleSunSpike
         ),
         toggle_row(
             "Melting-layer hint",
             s.melting_layer_hint_enabled,
+            SettingsFocus::MeltingLayerHint,
             SettingsMsg::ToggleMeltingLayer
         ),
         row![
@@ -1088,6 +1174,7 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
                 .color(glass_panel::TEXT_MUTED)
                 .width(Length::Fixed(200.0)),
             text_input("Auto / ZIP / lat, lon", &s.location_input)
+                .id(settings_widget::location_input_id())
                 .on_input(Message::LocationInputChanged)
                 .on_submit(Message::SubmitLocationInput)
                 .font(font)
@@ -1095,10 +1182,11 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
                 .padding(5)
                 .style(theme::dark_input_style)
                 .width(Length::Fixed(160.0)),
-            chip_btn(
-                text("Detect").font(font).size(11),
+            settings_btn(
+                text("Detect").font(font).size(11).into(),
                 false,
-                Message::DetectLocation
+                SettingsFocus::DetectLocation,
+                Message::DetectLocation,
             ),
         ]
         .spacing(6)
@@ -1109,9 +1197,10 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
                 .size(12)
                 .color(glass_panel::TEXT_MUTED),
             Space::new().width(Length::Fill),
-            chip_btn(
-                text("Use Current Site").font(font).size(11),
+            settings_btn(
+                text("Use Current Site").font(font).size(11).into(),
                 false,
+                SettingsFocus::UseCurrentSite,
                 Message::Settings(SettingsMsg::UseCurrentSite),
             ),
         ]
@@ -1120,18 +1209,25 @@ fn view_settings_modal<'a>(state: &'a AppState, font: Font) -> Element<'a, Messa
     .spacing(8)
     .width(Length::Fixed(480.0));
 
-    let modal = container(scrollable(body).height(Length::Shrink))
-        .padding(16)
-        .max_height(560.0)
-        .style(glass_panel::glass_style);
+    debug_assert_eq!(rendered_controls.get() + 1, SettingsFocus::ALL.len());
 
-    container(modal)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(theme::modal_backdrop_style)
-        .into()
+    let modal = container(
+        scrollable(body)
+            .id(settings_widget::scrollable_id())
+            .height(Length::Shrink),
+    )
+    .padding(16)
+    .max_height(560.0)
+    .style(glass_panel::glass_style);
+
+    opaque(
+        container(modal)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(theme::modal_backdrop_style),
+    )
 }
 
 fn view_alert_modal<'a>(alert: &'a crate::state::AlertModal, font: Font) -> Element<'a, Message> {

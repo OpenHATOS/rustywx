@@ -26,6 +26,7 @@ use crate::ui::message::{LayerToggle, Message, NhcOverlayKind, SettingsMsg};
 use crate::ui::theme;
 use crate::ui::views;
 use crate::widgets::dropdown::DropdownState;
+use crate::widgets::settings::{self as settings_widget, SettingsFocus};
 use crate::widgets::toast as toast_widget;
 use iced::keyboard::{self, Key};
 use iced::widget::image::Handle as ImageHandle;
@@ -211,6 +212,7 @@ impl RustyWxApp {
             settings: Settings::default(),
             pending_settings_load,
             show_settings_panel: false,
+            settings_focus: None,
             show_shortcuts: false,
             toast: None,
             view_mode: ViewMode::Radar,
@@ -257,6 +259,27 @@ impl RustyWxApp {
         self.started_at.elapsed().as_secs_f64()
     }
 
+    fn sync_settings_focus(&mut self) -> Task<Message> {
+        self.state.location_input_focused =
+            self.state.settings_focus == Some(SettingsFocus::LocationInput);
+        let focus_task = if self.state.location_input_focused {
+            iced::widget::operation::focus(settings_widget::location_input_id())
+        } else {
+            iced::widget::operation::focus(settings_widget::unfocus_id())
+        };
+        if let Some(focus) = self.state.settings_focus {
+            Task::batch([
+                focus_task,
+                iced::widget::operation::snap_to(
+                    settings_widget::scrollable_id(),
+                    focus.scroll_offset(),
+                ),
+            ])
+        } else {
+            focus_task
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let now = self.now_secs();
         match message {
@@ -277,12 +300,20 @@ impl RustyWxApp {
                 self.state.show_settings_panel = !self.state.show_settings_panel;
                 if self.state.show_settings_panel {
                     self.state.show_shortcuts = false;
+                    self.state.site_dropdown.close();
+                    self.state.tilt_dropdown.close();
+                    self.state.settings_focus = Some(SettingsFocus::FIRST);
+                } else {
+                    self.state.settings_focus = None;
                 }
+                return self.sync_settings_focus();
             }
             Message::ToggleShortcuts => {
                 self.state.show_shortcuts = !self.state.show_shortcuts;
-                if self.state.show_shortcuts {
+                if self.state.show_shortcuts && self.state.show_settings_panel {
                     self.state.show_settings_panel = false;
+                    self.state.settings_focus = None;
+                    return self.sync_settings_focus();
                 }
             }
             Message::ToggleFullscreen => {
@@ -507,10 +538,15 @@ impl RustyWxApp {
                 let _ = webbrowser::open(&url);
             }
             Message::CloseModal => {
+                let was_settings = self.state.show_settings_panel;
                 self.state.show_settings_panel = false;
+                self.state.settings_focus = None;
                 self.state.show_shortcuts = false;
                 self.state.alert_modal = None;
                 self.state.nhc_modal = NhcModal::None;
+                if was_settings {
+                    return self.sync_settings_focus();
+                }
             }
             Message::DismissToast => {
                 self.state.toast = None;
@@ -520,6 +556,10 @@ impl RustyWxApp {
             }
             Message::LocationInputChanged(s) => {
                 self.state.settings.location_input = s;
+                if self.state.show_settings_panel {
+                    self.state.settings_focus = Some(SettingsFocus::LocationInput);
+                    self.state.location_input_focused = true;
+                }
             }
             Message::SubmitLocationInput | Message::DetectLocation => {
                 let input = self.state.settings.location_input.clone();
@@ -532,6 +572,24 @@ impl RustyWxApp {
                     controller::recenter_on_user(&mut self.state);
                 }
                 self.state.cache.save_settings(&self.state.settings);
+            }
+            Message::SettingsPointerPressed => {
+                if self.state.show_settings_panel {
+                    return iced::widget::operation::is_focused(
+                        settings_widget::location_input_id(),
+                    )
+                    .map(Message::LocationInputFocusChanged);
+                }
+            }
+            Message::LocationInputFocusChanged(focused) => {
+                self.state.location_input_focused = focused;
+                if self.state.show_settings_panel {
+                    if focused {
+                        self.state.settings_focus = Some(SettingsFocus::LocationInput);
+                    } else if self.state.settings_focus == Some(SettingsFocus::LocationInput) {
+                        self.state.settings_focus = None;
+                    }
+                }
             }
             Message::ForecastSearchChanged(s) => {
                 self.state.fc_search_text = s;
@@ -556,8 +614,8 @@ impl RustyWxApp {
             Message::Tick => {
                 self.poll_background(now);
             }
-            Message::KeyPressed(key, _mods) => {
-                return self.handle_key(key);
+            Message::KeyPressed(key, mods) => {
+                return self.handle_key(key, mods);
             }
             Message::WindowResized(_, _) | Message::Noop => {}
         }
@@ -675,7 +733,42 @@ impl RustyWxApp {
         self.state.cache.save_settings(&self.state.settings);
     }
 
-    fn handle_key(&mut self, key: Key) -> Task<Message> {
+    fn handle_key(&mut self, key: Key, mods: keyboard::Modifiers) -> Task<Message> {
+        // Settings uses an app-managed focus ring because iced's
+        // `operation::focus_next`/`focus_previous` only traverse `Focusable`
+        // widgets (`text_input`), not `button`.
+        if self.state.show_settings_panel {
+            match key {
+                Key::Named(keyboard::key::Named::Escape) => {
+                    return self.update(Message::CloseModal);
+                }
+                Key::Named(keyboard::key::Named::Tab) => {
+                    let next = if mods.shift() {
+                        self.state
+                            .settings_focus
+                            .map_or(SettingsFocus::LAST, SettingsFocus::prev)
+                    } else {
+                        self.state
+                            .settings_focus
+                            .map_or(SettingsFocus::FIRST, SettingsFocus::next)
+                    };
+                    self.state.settings_focus = Some(next);
+                    return self.sync_settings_focus();
+                }
+                Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space) => {
+                    if !self.state.location_input_focused
+                        && let Some(msg) = self
+                            .state
+                            .settings_focus
+                            .and_then(SettingsFocus::activate_message)
+                    {
+                        return self.update(msg);
+                    }
+                }
+                _ => {}
+            }
+            return Task::none();
+        }
         // Don't steal single-letter shortcuts while a dropdown search is open.
         if self.state.site_dropdown.is_open() {
             if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
@@ -685,8 +778,7 @@ impl RustyWxApp {
         }
         match key {
             Key::Named(keyboard::key::Named::Escape) => {
-                if self.state.show_settings_panel
-                    || self.state.show_shortcuts
+                if self.state.show_shortcuts
                     || self.state.alert_modal.is_some()
                     || !matches!(self.state.nhc_modal, NhcModal::None)
                 {
@@ -1236,13 +1328,26 @@ impl RustyWxApp {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let tick = iced::time::every(Duration::from_millis(50)).map(|_| Message::Tick);
-        let events = iced::event::listen_with(|event, _status, _id| match event {
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+        let key_events = iced::event::listen_with(|event, status, _id| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if status == iced::event::Status::Ignored
+                    || matches!(key, Key::Named(keyboard::key::Named::Escape)) =>
+            {
                 Some(Message::KeyPressed(key, modifiers))
             }
             _ => None,
         });
-        Subscription::batch([tick, events])
+        if self.state.show_settings_panel {
+            let pointer_events = iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => {
+                    Some(Message::SettingsPointerPressed)
+                }
+                _ => None,
+            });
+            Subscription::batch([tick, key_events, pointer_events])
+        } else {
+            Subscription::batch([tick, key_events])
+        }
     }
 }
 

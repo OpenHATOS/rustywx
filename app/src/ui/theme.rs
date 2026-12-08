@@ -33,6 +33,13 @@ pub fn modal_backdrop_style(_theme: &Theme) -> container::Style {
 }
 
 pub fn chip_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    chip_button_style_focused(active, false)
+}
+
+pub fn chip_button_style_focused(
+    active: bool,
+    focused: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let base_bg = if active {
             Color::from_rgb(
@@ -47,9 +54,12 @@ pub fn chip_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> but
             button::Status::Hovered => {
                 Color::from_rgba(base_bg.r + 0.06, base_bg.g + 0.06, base_bg.b + 0.06, 1.0)
             }
+            _ if focused => {
+                Color::from_rgba(base_bg.r + 0.04, base_bg.g + 0.04, base_bg.b + 0.04, 1.0)
+            }
             _ => base_bg,
         };
-        let border_color = if active {
+        let border_color = if active || focused {
             glass_panel::ACCENT
         } else {
             glass_panel::GLASS_BORDER
@@ -59,7 +69,7 @@ pub fn chip_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> but
             text_color: glass_panel::TEXT_PRIMARY,
             border: Border {
                 color: border_color,
-                width: 1.0,
+                width: if focused { 2.0 } else { 1.0 },
                 radius: 4.0.into(),
             },
             ..Default::default()
