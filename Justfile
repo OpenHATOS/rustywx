@@ -75,6 +75,10 @@ lychee:
 kingfisher:
     kingfisher scan --exclude target --exclude .git --exclude Cargo.lock .
 
+# ── Workflow policy check (zizmor) ──────────────────────────────
+zizmor:
+    zizmor --format plain .github/workflows
+
 # ── Pre-commit ──────────────────────────────────────────────────
 pre-commit:
     pre-commit run --all-files

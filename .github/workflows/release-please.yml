@@ -15,8 +15,7 @@ env:
   RUST_BACKTRACE: 1
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   # Maintains the release PR; on merge, cuts the tag + GitHub release.
@@ -24,6 +23,9 @@ jobs:
     name: release-please
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
       # Manifest mode prefixes per-package outputs by path ("app--…"); the
       # unprefixed release_created is for the repo root and is always empty
@@ -44,6 +46,8 @@ jobs:
     name: validate recovery release
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -51,6 +55,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
           ref: ${{ inputs.tag_name }}
+          persist-credentials: false
 
       - id: release
         name: Verify release tag and package version
@@ -86,6 +91,8 @@ jobs:
     needs: [release-please, recovery]
     if: ${{ always() && (needs.release-please.outputs.releases_created == 'true' || needs.recovery.outputs.releases_created == 'true') }}
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +115,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
+          persist-credentials: false
 
       - name: Install Linux GUI/audio build deps
         if: runner.os == 'Linux'
@@ -137,6 +145,7 @@ jobs:
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
         with:
           key: ${{ matrix.target }}
+          lookup-only: true
 
       # release-please bumps app/Cargo.toml but cannot maintain the
       # workspace-root Cargo.lock. `cargo update --workspace` refreshes only
@@ -317,6 +326,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.release-please.outputs.tag_name }}
+          persist-credentials: false
 
       - name: Install Linux GUI/audio build deps
         run: |

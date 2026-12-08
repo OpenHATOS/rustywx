@@ -1,0 +1,11 @@
+# Maintainers own everything by default and are requested as reviewers on
+# changes to workflows, release automation and security policy. Review is
+# requested, not enforced: the Main ruleset requires 0 approvals while there is
+# a single maintainer (see GOVERNANCE.md).
+*                         @kerryhatcher
+/.github/                 @kerryhatcher
+/release-please-config.json @kerryhatcher
+/scripts/                 @kerryhatcher
+/packaging/               @kerryhatcher
+/SECURITY.md              @kerryhatcher
+/deny.toml                @kerryhatcher
