@@ -58,6 +58,7 @@ dbz = "dbz"
 flate = "flate"
 ureq = "ureq"
 rusqlite = "rusqlite"
+writeable = "writeable"
 # GIS terms
 GeoJSON = "GeoJSON"
 geojson = "geojson"
