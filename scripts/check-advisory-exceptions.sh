@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# (GNU date required: Linux and CI only.)
 # Verify every advisory exception in deny.toml has an owner, review-by date,
 # and rationale, has not passed its review-by date, and stays in sync with
 # .github/workflows/ci.yml's cargo audit ignore list.

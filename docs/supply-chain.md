@@ -26,7 +26,8 @@ This document describes the dependency and supply-chain controls for `rustywx`, 
      - `google` (`https://raw.githubusercontent.com/google/rust-crate-audits/main/audits.toml`)
      - `bytecode-alliance` (`https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml`)
    - `supply-chain/imports.lock` pins the imported audit state so CI and scheduled scans run `cargo vet --locked` without unreviewed remote changes.
-   - Baseline `[[exemptions.*]]` entries created at initialization are time-limited (owned by `@kerryhatcher`, initial review target `2027-03-08`).
+   - Baseline `[[exemptions.*]]` entries created at initialization are **not** machine-time-limited: cargo-vet has no expiry field, so nothing enforces a deadline for them, unlike the advisory exceptions in `deny.toml`, whose review-by dates are enforced by `scripts/check-advisory-exceptions.sh`. The owner is `@kerryhatcher` and the manual review target is `2027-03-08`.
+  - Honest baseline: of the locked crate versions, 535 are covered only by exemptions (not reviewed), 87 are fully audited through imported upstream audits and 2 partially. No audits were written in this repository. `cargo vet --locked` passing means the exemptions and imports cover the lockfile, not that the dependencies were reviewed here.
 
 4. **Dependabot (`.github/dependabot.yml`)**
    - Weekly grouped updates (Mondays 09:00 UTC) for both `cargo` and `github-actions` ecosystems.
