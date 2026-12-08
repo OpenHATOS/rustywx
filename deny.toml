@@ -4,36 +4,21 @@
 [graph]
 targets = [
     { triple = "x86_64-unknown-linux-gnu" },
-    { triple = "wasm32-unknown-unknown" },
+    { triple = "aarch64-unknown-linux-gnu" },
+    { triple = "aarch64-apple-darwin" },
+    { triple = "x86_64-pc-windows-msvc" },
 ]
 all-features = true
 
 [advisories]
 ignore = [
-    # ttf-parser 0.21.1 is unmaintained; transitive via ply-engine
-    # → macroquad-ply → fontdue. No fix available upstream until ply-engine
-    # updates its font rendering backend. Pinned in fontdue 0.9.3.
-    "RUSTSEC-2026-0192",
-    # zbus_names, zvariant, and zvariant_derive are unmaintained. All three
-    # are transitive via ply-engine → accesskit_unix → zbus, the Linux
-    # accessibility (AT-SPI) backend — not reachable on the macOS/Windows
-    # builds this app actually ships, and not a direct dependency we can
-    # swap out. Bumped to the latest available versions (zbus_names
-    # 4.3.5, zvariant/zvariant_derive 5.15.1); the advisories are against
-    # the crates' maintenance status, not a specific version, so no bump
-    # clears them.
-    "RUSTSEC-2026-0370",
-    "RUSTSEC-2026-0371",
-    "RUSTSEC-2026-0372",
-    # chrono is flagged unmaintained, all versions affected, no safe upgrade.
-    # It is a direct dependency and also pulled in by nexrad-data and
-    # nexrad-decode, so it cannot be swapped out quickly. Migrating to jiff
-    # or time is tracked separately; revisit when the nexrad crates move.
-    "RUSTSEC-2026-0543",
-    # paste 1.0.15 is unmaintained; transitive via iced / wgpu / metal.
-    "RUSTSEC-2024-0436",
-    # rustybuzz 0.20.1 is unmaintained; transitive via iced -> resvg -> usvg.
-    "RUSTSEC-2026-0206",
+    "RUSTSEC-2026-0192", # owner: @kerryhatcher | review-by: 2027-03-08 | ttf-parser 0.21.1/0.25.1 unmaintained; transitive via fontdue and resvg, no upstream fix yet
+    "RUSTSEC-2026-0370", # owner: @kerryhatcher | review-by: 2027-03-08 | zvariant unmaintained; transitive via iced_winit -> mundy -> zbus (Linux AT-SPI/portal)
+    "RUSTSEC-2026-0371", # owner: @kerryhatcher | review-by: 2027-03-08 | zbus_names unmaintained; transitive via iced_winit -> mundy -> zbus (Linux AT-SPI/portal)
+    "RUSTSEC-2026-0372", # owner: @kerryhatcher | review-by: 2027-03-08 | zvariant_derive unmaintained; transitive via iced_winit -> mundy -> zbus (Linux AT-SPI/portal)
+    "RUSTSEC-2026-0543", # owner: @kerryhatcher | review-by: 2027-03-08 | chrono unmaintained; direct dep and pulled in by nexrad-data/nexrad-decode, migration tracked separately
+    "RUSTSEC-2024-0436", # owner: @kerryhatcher | review-by: 2027-03-08 | paste 1.0.15 unmaintained; transitive via iced / wgpu / metal
+    "RUSTSEC-2026-0206", # owner: @kerryhatcher | review-by: 2027-03-08 | rustybuzz 0.20.1 unmaintained; transitive via iced -> resvg -> usvg
 ]
 
 [licenses]
