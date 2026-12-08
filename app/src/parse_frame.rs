@@ -14,7 +14,7 @@ use crate::background_work::{
 };
 use crate::borders;
 use crate::net_port::NetPort;
-use crate::nhc::{NhcFetchState, NhcMetadataBodies, NhcPoll};
+use crate::nhc::{NhcFetchState, NhcMetadataBodies, NhcPhase2Input, NhcPoll};
 use std::time::{Duration, Instant};
 
 /// Delay before alerts/NHC retry after a lost generation (matches the
@@ -42,9 +42,12 @@ pub struct ParseFrame {
     pub borders_owner: Option<u64>,
     pub alerts_owner: Option<u64>,
     pub nhc_owner: Option<u64>,
+    pub nhc_phase2_owner: Option<u64>,
+    nhc_applied_generation: u64,
     pub pending_borders: Option<BorderBodies>,
     pub pending_alerts: Option<String>,
     pub pending_nhc: Option<NhcMetadataBodies>,
+    pub pending_nhc_phase2: Option<Box<NhcPhase2Input>>,
     pub borders_lost_refetch: bool,
     pub alerts_retry_at: f64,
     pub nhc_retry_at: f64,
@@ -52,7 +55,7 @@ pub struct ParseFrame {
     /// (non-lost-generation) Borders/Alerts fetch error.
     pub borders_error_retry_at: Option<f64>,
     pub alerts_error_retry_at: Option<f64>,
-    full_logged: [bool; 4],
+    full_logged: [bool; 5],
 }
 
 enum Admit {
@@ -74,15 +77,18 @@ impl ParseFrame {
             borders_owner: None,
             alerts_owner: None,
             nhc_owner: None,
+            nhc_phase2_owner: None,
+            nhc_applied_generation: 0,
             pending_borders: None,
             pending_alerts: None,
             pending_nhc: None,
+            pending_nhc_phase2: None,
             borders_lost_refetch: false,
             alerts_retry_at: 0.0,
             nhc_retry_at: 0.0,
             borders_error_retry_at: None,
             alerts_error_retry_at: None,
-            full_logged: [false; 4],
+            full_logged: [false; 5],
         }
     }
 
@@ -130,6 +136,31 @@ impl ParseFrame {
     }
     pub fn claim_nhc(&mut self, generation: u64) -> bool {
         take_if(&mut self.nhc_owner, generation)
+    }
+    pub fn claim_nhc_phase2(&mut self, generation: u64) -> bool {
+        if generation <= self.nhc_applied_generation {
+            return false;
+        }
+        if take_if(&mut self.nhc_phase2_owner, generation) {
+            self.nhc_applied_generation = generation;
+            true
+        } else {
+            false
+        }
+    }
+    /// Abandon any in-flight NHC cycle and clear queued phase-1/phase-2 work.
+    pub fn reset_nhc_cycle(
+        &mut self,
+        nhc_state: &mut NhcFetchState,
+        net: &mut impl NetPort,
+        fired: &mut bool,
+    ) {
+        nhc_state.abandon_cycle_quietly_with(net);
+        self.nhc_owner = None;
+        self.nhc_phase2_owner = None;
+        self.pending_nhc = None;
+        self.pending_nhc_phase2 = None;
+        *fired = false;
     }
 
     /// Submit a payload. `next_generation` only advances on success.
@@ -190,8 +221,11 @@ impl ParseFrame {
                 self.alerts_retry_at = mono + LOST_RETRY.as_secs_f64();
                 lost.push("alerts");
             }
-            if self.nhc_owner.take().is_some() {
+            let lost_nhc_p1 = self.nhc_owner.take().is_some();
+            let lost_nhc_p2 = self.nhc_phase2_owner.take().is_some();
+            if lost_nhc_p1 || lost_nhc_p2 {
                 self.pending_nhc = None;
+                self.pending_nhc_phase2 = None;
                 nhc_state.abandon_cycle_quietly_with(net);
                 *nhc_fired = false;
                 self.nhc_retry_at = mono + LOST_RETRY.as_secs_f64();
@@ -209,7 +243,7 @@ impl ParseFrame {
         }
         match self.supervisor.try_restart(bg, now) {
             RecoveryAction::Restarted => {
-                self.full_logged = [false; 4];
+                self.full_logged = [false; 5];
                 fx.push(FrameEffect::Log(
                     "startup phase=parse_worker_restarted".to_owned(),
                 ));
@@ -230,7 +264,10 @@ impl ParseFrame {
                 if nhc_state.abandon_cycle_quietly_with(net) {
                     *nhc_fired = false;
                 }
+                self.nhc_owner = None;
+                self.nhc_phase2_owner = None;
                 self.pending_nhc = None;
+                self.pending_nhc_phase2 = None;
                 adeck.enter_parse_terminal(net);
                 fx.push(FrameEffect::Log(
                     "Warning: startup phase=parse_worker_failed".to_owned(),
@@ -449,6 +486,14 @@ impl ParseFrame {
                         self.pending_nhc = Some(bodies);
                     }
                 }
+                Ok(NhcPoll::Phase2(input)) => {
+                    if avail == ParseAvailability::Terminal {
+                        nhc_state.abandon_cycle_quietly_with(net);
+                        *fired = false;
+                    } else {
+                        self.pending_nhc_phase2 = Some(input);
+                    }
+                }
                 // The worker is gone for good: the terminal toast already
                 // fired once, so a queued cycle error stays quiet. A Phase 2
                 // `Complete` must still reach the caller.
@@ -466,6 +511,7 @@ impl ParseFrame {
         }
         if avail == ParseAvailability::Terminal {
             self.pending_nhc = None;
+            self.pending_nhc_phase2 = None;
         }
         if avail == ParseAvailability::Accepting
             && let Some(b) = self.pending_nhc.take()
@@ -514,13 +560,39 @@ impl ParseFrame {
                 Admit::Rejected { .. } => unreachable!("payload kind is preserved"),
             }
         }
+        if avail == ParseAvailability::Accepting
+            && let Some(input) = self.pending_nhc_phase2.take()
+        {
+            let bytes = input.payload_size();
+            match self.admit(bg, ParsePayload::NhcPhase2(input), now) {
+                Admit::Ok(g) => {
+                    self.nhc_phase2_owner = Some(g);
+                    self.full_logged[4] = false;
+                    fx.push(FrameEffect::Log(format!(
+                        "startup phase=nhc_phase2_response generation={g} payload_bytes={bytes}"
+                    )));
+                }
+                Admit::Rejected {
+                    payload: ParsePayload::NhcPhase2(input),
+                    full,
+                } => {
+                    self.pending_nhc_phase2 = Some(input);
+                    if full {
+                        self.note_full(4, "nhc_phase2", &mut fx);
+                    }
+                }
+                Admit::Rejected { .. } => unreachable!("payload kind is preserved"),
+            }
+        }
         // `out` is applied by the caller after this returns (it installs the
         // bundle that `has_bundle` reflects), so a terminal poll defers any
         // refresh to the next frame instead of starting a redundant cycle.
         if !*fired
             && out.is_none()
             && self.nhc_owner.is_none()
+            && self.nhc_phase2_owner.is_none()
             && self.pending_nhc.is_none()
+            && self.pending_nhc_phase2.is_none()
             && avail == ParseAvailability::Accepting
             && mono >= self.nhc_retry_at
             && (!has_bundle || mono - *last_poll > refresh_secs)
@@ -689,6 +761,7 @@ mod tests {
                 ParsePayload::Borders { states, .. } => format!("borders:{states}"),
                 ParsePayload::Alerts(a) => format!("alerts:{a}"),
                 ParsePayload::NhcMetadata { storms, .. } => format!("nhc:{storms}"),
+                ParsePayload::NhcPhase2(_) => "nhc_phase2".to_owned(),
                 ParsePayload::ADeck { storm_id, gz } => format!("adeck:{storm_id}:{gz:?}"),
             });
             if gated {
@@ -716,6 +789,9 @@ mod tests {
                     gis_points: None,
                     gis_ww: None,
                 }),
+                ParsePayload::NhcPhase2(input) => {
+                    ParsedData::NhcPhase2(Box::new(nhc::parse_phase2(*input)))
+                }
                 ParsePayload::ADeck { storm_id, .. } => ParsedData::ADeck(StormGuidance {
                     storm_id,
                     init: 2026100912,
@@ -1081,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn exhaustion_leaves_phase_two_to_finish_on_real_transport() {
+    fn exhaustion_in_phase_two_settles_quietly_and_cancels_pending_net() {
         let mut r = rig(false);
         let t = r.t0;
         let fx = {
@@ -1109,32 +1185,21 @@ mod tests {
                 Some(serde_json::Value::Null),
             );
             assert!(r.nhc.is_fetching());
-            let cancelled_before = r.net.cancelled.len();
             let fx = r.kill_and_supervise(tt);
-            assert_eq!(
-                r.net.cancelled.len(),
-                cancelled_before,
-                "phase two keeps its ids"
+            assert!(
+                r.net.cancelled.contains(&"nhc-gis-7".to_string()),
+                "exhaustion settles phase two and cancels pending net ids"
             );
             fx
         };
         assert!(logs(&fx).contains("parse_worker_failed"));
+        assert_eq!(fx.iter().filter(|e| **e == FrameEffect::Toast).count(), 1);
         assert_eq!(r.avail(), ParseAvailability::Terminal);
-        assert!(r.nf, "cycle still owns fired until Complete");
-        r.net
-            .respond("nhc-gis-7", NetPoll::Done(Ok(b"{}".to_vec())));
-        let mut done = None;
-        for _ in 0..5 {
-            if let (_, Some(out)) = r.nhc(t, 1.0) {
-                done = Some(out);
-                break;
-            }
-        }
-        assert!(matches!(done, Some(Ok(NhcPoll::Complete(_)))));
-        assert!(!r.nf);
+        assert!(!r.nf && !r.nhc.is_fetching());
         let fired = r.fired();
         for i in 0..1000 {
-            assert!(r.nhc(t, 1e6 + i as f64).1.is_none());
+            let (fx, out) = r.nhc(t, 1e6 + i as f64);
+            assert!(fx.is_empty() && out.is_none());
         }
         assert_eq!(r.fired(), fired, "no refresh after terminal");
     }
@@ -1157,6 +1222,20 @@ mod tests {
             Some(serde_json::Value::Null),
             Some(serde_json::Value::Null),
         );
+        r.nhc(t, 1.0);
+        assert_eq!(r.frame.nhc_phase2_owner, Some(2));
+        let got = r.drain_n(2);
+        let p2 = got
+            .into_iter()
+            .find(|res| res.generation == 2)
+            .expect("NhcPhase2 result");
+        match p2.result {
+            Ok(ParsedData::NhcPhase2(out)) => {
+                assert!(r.frame.claim_nhc_phase2(2));
+                r.nhc.accept_phase2(*out, None);
+            }
+            _ => panic!("expected NhcPhase2"),
+        }
     }
 
     #[test]
@@ -1223,6 +1302,7 @@ mod tests {
         borders: Vec<u64>,
         alerts: Vec<u64>,
         nhc: Vec<u64>,
+        nhc_phase2: Vec<u64>,
         adeck: Vec<(u64, InsertOutcome)>,
         stale: Vec<u64>,
     }
@@ -1252,6 +1332,9 @@ mod tests {
                     }
                     Ok(ParsedData::Alerts(_)) if self.frame.claim_alerts(g) => out.alerts.push(g),
                     Ok(ParsedData::NhcMetadata(_)) if self.frame.claim_nhc(g) => out.nhc.push(g),
+                    Ok(ParsedData::NhcPhase2(_)) if self.frame.claim_nhc_phase2(g) => {
+                        out.nhc_phase2.push(g)
+                    }
                     Ok(ParsedData::ADeck(guidance)) => {
                         match adeck_fetch::apply_parse_result(
                             &mut self.adeck,
@@ -1865,5 +1948,393 @@ mod tests {
         let mut r = rig(false);
         let fx = exhaust(&mut r);
         assert!(logs(&fx).contains("parse_worker_failed"));
+    }
+
+    fn storm_json(id: &str, name: &str) -> Vec<u8> {
+        format!(
+            r#"{{"activeStorms":[{{"id":"{id}","binNumber":"AT2","name":"{name}","classification":"HU","intensity":"100","pressure":"970","latitudeNumeric":25.0,"longitudeNumeric":-80.0,"lastUpdate":""}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn nhc_phase2_delayed_parse_does_not_stall_rendering() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let parse_fn: ParseFn = Arc::new(move |p| match p {
+            ParsePayload::NhcMetadata { storms, .. } => Ok(ParsedData::NhcMetadata(NhcMetadata {
+                metas: nhc::parse_current_storms(&storms).unwrap(),
+                gis_cone: None,
+                gis_track: None,
+                gis_points: None,
+                gis_ww: None,
+            })),
+            ParsePayload::NhcPhase2(input) => {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(ParsedData::NhcPhase2(Box::new(nhc::parse_phase2(*input))))
+            }
+            _ => Ok(ParsedData::Alerts(Vec::new())),
+        });
+        let mut bg = BackgroundWorkers::with_parse_fn(
+            rt.handle(),
+            parse_fn,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        let mut frame = ParseFrame::new();
+        let mut net = FakeNet::default();
+        let mut nhc = NhcFetchState::new();
+        let mut fired = false;
+        let mut last_poll = 0.0;
+        let now = Instant::now();
+
+        let avail = frame.availability(&bg);
+        frame.nhc_step(
+            &bg,
+            &mut nhc,
+            &mut net,
+            false,
+            &mut fired,
+            &mut last_poll,
+            300.0,
+            avail,
+            now,
+            1.0,
+        );
+        net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(br#"{"activeStorms":[]}"#.to_vec())),
+        );
+        for id in nhc::phase_one_net_ids().iter().skip(1) {
+            net.respond(id, NetPoll::Done(Ok(br#"{"features":[]}"#.to_vec())));
+        }
+        frame.nhc_step(
+            &bg,
+            &mut nhc,
+            &mut net,
+            false,
+            &mut fired,
+            &mut last_poll,
+            300.0,
+            avail,
+            now,
+            1.0,
+        );
+        assert_eq!(frame.nhc_owner, Some(1));
+
+        // Drain metadata result and enter phase 2.
+        let mut got_meta = None;
+        for _ in 0..200 {
+            if let Some(r) = frame.drain(&mut bg).results.into_iter().next() {
+                got_meta = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Ok(ParsedData::NhcMetadata(meta)) = got_meta.unwrap().result else {
+            panic!("expected NhcMetadata");
+        };
+        assert!(frame.claim_nhc(1));
+        nhc.accept_metadata_with(
+            &mut net,
+            meta.metas,
+            meta.gis_cone,
+            meta.gis_track,
+            meta.gis_points,
+            meta.gis_ww,
+        );
+
+        // Step once to hand off Phase2 to the background worker.
+        frame.nhc_step(
+            &bg,
+            &mut nhc,
+            &mut net,
+            false,
+            &mut fired,
+            &mut last_poll,
+            300.0,
+            avail,
+            now,
+            1.0,
+        );
+        assert_eq!(frame.nhc_phase2_owner, Some(2));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While Phase2 parse is blocked, render frames must return immediately.
+        let fired_before = net.fired.len();
+        for _ in 0..10 {
+            let t_start = Instant::now();
+            let d = frame.drain(&mut bg);
+            assert!(d.results.is_empty());
+            let (_, out) = frame.nhc_step(
+                &bg,
+                &mut nhc,
+                &mut net,
+                false,
+                &mut fired,
+                &mut last_poll,
+                300.0,
+                avail,
+                now,
+                1.0,
+            );
+            assert!(out.is_none());
+            assert!(t_start.elapsed() < crate::background_work::FRAME_BUDGET);
+        }
+        assert_eq!(net.fired.len(), fired_before);
+
+        release_tx.send(()).unwrap();
+        let mut got_p2 = None;
+        for _ in 0..200 {
+            if let Some(r) = frame.drain(&mut bg).results.into_iter().next() {
+                got_p2 = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let p2 = got_p2.unwrap();
+        assert_eq!(p2.generation, 2);
+        let Ok(ParsedData::NhcPhase2(output)) = p2.result else {
+            panic!("expected NhcPhase2");
+        };
+        assert!(frame.claim_nhc_phase2(2));
+        nhc.accept_phase2(*output, None);
+        let (_, out) = frame.nhc_step(
+            &bg,
+            &mut nhc,
+            &mut net,
+            false,
+            &mut fired,
+            &mut last_poll,
+            300.0,
+            avail,
+            now,
+            1.0,
+        );
+        assert!(matches!(out, Some(Ok(NhcPoll::Complete(_)))));
+    }
+
+    #[test]
+    fn nhc_phase2_parks_under_queue_pressure_and_survives_restart() {
+        let mut r = rig(true);
+        let t = r.t0;
+        // Occupy the worker with a gated Borders job, then fill the 4-slot queue.
+        r.borders(t);
+        r.respond_borders();
+        r.borders(t);
+        r.wait_gate("borders");
+        for i in 0..4 {
+            assert!(
+                r.bg.try_submit_parse(ParseRequest {
+                    generation: 900 + i,
+                    payload: ParsePayload::Alerts(format!("fill-{i}")),
+                    submitted_at: t,
+                })
+                .is_ok()
+            );
+        }
+
+        // Drive NHC state directly to Phase2 ready-to-handoff.
+        r.nhc.start_with(&mut r.net);
+        r.nf = true;
+        r.net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(b"{}".to_vec())),
+        );
+        assert!(matches!(
+            r.nhc.poll_with(&mut r.net),
+            Some(Ok(NhcPoll::Metadata(_)))
+        ));
+        r.nhc.accept_metadata_with(
+            &mut r.net,
+            vec![],
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+        );
+
+        let (fx, out) = r.nhc(t, 1.0);
+        assert!(out.is_none());
+        assert!(r.frame.pending_nhc_phase2.is_some());
+        assert!(r.frame.nhc_phase2_owner.is_none());
+        assert!(logs(&fx).contains("nhc_phase2_parse_queue_full"));
+
+        // Kill the worker while Phase2 is parked, then restart it.
+        r.bg.kill_parse_worker_for_test();
+        let (_, fx) = r.supervise(t, 1.0);
+        assert!(logs(&fx).contains("parse_worker_restarted"));
+        assert!(r.frame.pending_nhc_phase2.is_some());
+
+        // Next frame admits the parked Phase2 payload and completes.
+        let (_, out) = r.nhc(t, 1.0);
+        assert!(out.is_none());
+        assert!(r.frame.pending_nhc_phase2.is_none());
+        assert!(r.frame.nhc_phase2_owner.is_some());
+        let g = r.frame.nhc_phase2_owner.unwrap();
+        let got = r.drain_n(1);
+        assert_eq!(got[0].generation, g);
+        assert_eq!(r.apply(got).nhc_phase2, [g]);
+    }
+
+    #[test]
+    fn nhc_phase2_late_result_cannot_overwrite_newer_generation() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let parse_fn: ParseFn = Arc::new(move |p| match p {
+            ParsePayload::NhcPhase2(input) => {
+                Ok(ParsedData::NhcPhase2(Box::new(nhc::parse_phase2(*input))))
+            }
+            _ => Ok(ParsedData::Alerts(Vec::new())),
+        });
+        let mut bg = BackgroundWorkers::with_parse_fn(
+            rt.handle(),
+            parse_fn,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        let mut frame = ParseFrame::new();
+        let mut net = FakeNet::default();
+        let mut nhc = NhcFetchState::new();
+        let mut fired = true;
+        let mut last_poll = 0.0;
+        let now = Instant::now();
+        let avail = frame.availability(&bg);
+
+        // Cycle 1 submits Phase2 (generation 1) and produces a result on the worker.
+        nhc.start_with(&mut net);
+        net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(storm_json("al012026", "CycleOne"))),
+        );
+        assert!(matches!(
+            nhc.poll_with(&mut net),
+            Some(Ok(NhcPoll::Metadata(_)))
+        ));
+        let metas_1 = nhc::parse_current_storms(
+            std::str::from_utf8(&storm_json("al012026", "CycleOne")).unwrap(),
+        )
+        .unwrap();
+        nhc.accept_metadata_with(
+            &mut net,
+            metas_1,
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+        );
+        for (id, _) in net.fired.clone() {
+            if id.starts_with("nhc-text-") || id.starts_with("nhc-img-") {
+                net.respond(&id, NetPoll::Done(Err("404".into())));
+            }
+        }
+        frame.nhc_step(
+            &bg,
+            &mut nhc,
+            &mut net,
+            false,
+            &mut fired,
+            &mut last_poll,
+            300.0,
+            avail,
+            now,
+            1.0,
+        );
+        assert_eq!(frame.nhc_phase2_owner, Some(1));
+
+        // Hold Cycle 1's result (generation 1) before the UI drains/applies it.
+        let mut late_gen1 = None;
+        for _ in 0..200 {
+            if let Some(r) = frame.drain(&mut bg).results.into_iter().next() {
+                late_gen1 = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let late_gen1 = late_gen1.expect("Cycle 1 result");
+        assert_eq!(late_gen1.generation, 1);
+
+        // Supersede Cycle 1 via reset_nhc_cycle, then run Cycle 2 to completion (generation 2).
+        frame.reset_nhc_cycle(&mut nhc, &mut net, &mut fired);
+        nhc.start_with(&mut net);
+        fired = true;
+        net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(storm_json("ep042026", "CycleTwo"))),
+        );
+        assert!(matches!(
+            nhc.poll_with(&mut net),
+            Some(Ok(NhcPoll::Metadata(_)))
+        ));
+        let metas_2 = nhc::parse_current_storms(
+            std::str::from_utf8(&storm_json("ep042026", "CycleTwo")).unwrap(),
+        )
+        .unwrap();
+        nhc.accept_metadata_with(
+            &mut net,
+            metas_2,
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+        );
+        for (id, _) in net.fired.clone() {
+            if id.starts_with("nhc-text-") || id.starts_with("nhc-img-") {
+                net.respond(&id, NetPoll::Done(Err("404".into())));
+            }
+        }
+        frame.nhc_step(
+            &bg,
+            &mut nhc,
+            &mut net,
+            false,
+            &mut fired,
+            &mut last_poll,
+            300.0,
+            avail,
+            now,
+            2.0,
+        );
+        assert_eq!(frame.nhc_phase2_owner, Some(2));
+        assert!(!frame.claim_nhc_phase2(late_gen1.generation));
+
+        let mut got_gen2 = None;
+        for _ in 0..200 {
+            if let Some(r) = frame.drain(&mut bg).results.into_iter().next() {
+                got_gen2 = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Ok(ParsedData::NhcPhase2(out2)) = got_gen2.unwrap().result else {
+            panic!("expected NhcPhase2 gen 2");
+        };
+        assert!(frame.claim_nhc_phase2(2));
+        nhc.accept_phase2(*out2, None);
+        let (_, out) = frame.nhc_step(
+            &bg,
+            &mut nhc,
+            &mut net,
+            false,
+            &mut fired,
+            &mut last_poll,
+            300.0,
+            avail,
+            now,
+            2.0,
+        );
+        let Some(Ok(NhcPoll::Complete(bundle))) = out else {
+            panic!("expected Cycle 2 Complete");
+        };
+        assert_eq!(bundle.metas[0].name, "CycleTwo");
+
+        // After Cycle 2 completes, Cycle 1's late generation is still rejected.
+        assert!(!frame.claim_nhc_phase2(late_gen1.generation));
     }
 }

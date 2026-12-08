@@ -7,7 +7,7 @@
 use crate::alerts::{self, Alert};
 use crate::borders::{self, Ring};
 use crate::model::{Product, SweepData};
-use crate::nhc::{self, StormMeta};
+use crate::nhc::{self, NhcPhase2Input, NhcPhase2Output, StormMeta};
 use crate::scope::{self, QcConfig, QcReport};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -161,6 +161,7 @@ pub enum ParsePayload {
         gis_points: Option<String>,
         gis_ww: Option<String>,
     },
+    NhcPhase2(Box<NhcPhase2Input>),
     /// Gzipped ATCF a-deck body for one storm (spaghetti-models overlay).
     ADeck {
         storm_id: String,
@@ -174,6 +175,7 @@ impl ParsePayload {
             Self::Borders { .. } => "borders_parse",
             Self::Alerts(_) => "alerts_parse",
             Self::NhcMetadata { .. } => "nhc_metadata_parse",
+            Self::NhcPhase2(_) => "nhc_phase2_parse",
             Self::ADeck { .. } => "adeck_parse",
         }
     }
@@ -199,6 +201,7 @@ impl ParsePayload {
                     + gis_points.as_ref().map_or(0, String::len)
                     + gis_ww.as_ref().map_or(0, String::len)
             }
+            Self::NhcPhase2(input) => input.payload_size(),
             Self::ADeck { gz, .. } => gz.len(),
         }
     }
@@ -222,6 +225,7 @@ pub enum ParsedData {
     Borders(Vec<Ring>),
     Alerts(Vec<Alert>),
     NhcMetadata(NhcMetadata),
+    NhcPhase2(Box<NhcPhase2Output>),
     ADeck(crate::adeck::StormGuidance),
 }
 
@@ -607,6 +611,9 @@ fn parse(payload: ParsePayload) -> Result<ParsedData, String> {
                     })
                 })
                 .map_err(|e| format!("{e:#}"))
+        }
+        ParsePayload::NhcPhase2(input) => {
+            Ok(ParsedData::NhcPhase2(Box::new(nhc::parse_phase2(*input))))
         }
         ParsePayload::ADeck { storm_id, gz } => {
             crate::adeck::guidance_from_gzip(&storm_id, &gz, chrono::Utc::now().timestamp())

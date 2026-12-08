@@ -339,7 +339,12 @@ impl RustyWxApp {
             }
             Message::RefreshAll => {
                 self.state.alerts_fetch_fired = false;
-                self.state.nhc_fetch_fired = false;
+                let mut http_net = HttpNet;
+                self.parse_frame.reset_nhc_cycle(
+                    &mut self.state.nhc_fetch,
+                    &mut http_net,
+                    &mut self.state.nhc_fetch_fired,
+                );
                 self.state.needs_reraster = true;
             }
             Message::ToggleSiteDropdown => {
@@ -1037,6 +1042,13 @@ impl RustyWxApp {
                         meta.gis_ww,
                     );
                 }
+                Ok(ParsedData::NhcPhase2(output))
+                    if self.parse_frame.claim_nhc_phase2(parsed.generation) =>
+                {
+                    self.state
+                        .nhc_fetch
+                        .accept_phase2(*output, self.state.nhc_bundle.as_ref());
+                }
                 Ok(ParsedData::ADeck(guidance)) => {
                     let fetched_at = chrono::Utc::now().timestamp();
                     let _ = crate::adeck_fetch::apply_parse_result(
@@ -1069,10 +1081,14 @@ impl RustyWxApp {
                         let b = self.parse_frame.claim_borders(parsed.generation);
                         let a = self.parse_frame.claim_alerts(parsed.generation);
                         let n = self.parse_frame.claim_nhc(parsed.generation);
+                        let n2 = self.parse_frame.claim_nhc_phase2(parsed.generation);
                         if n {
                             self.state.nhc_fetch.reject_metadata(err.clone());
                         }
-                        if b || a || n {
+                        if n2 {
+                            self.state.nhc_fetch.reject_phase2(err.clone());
+                        }
+                        if b || a || n || n2 {
                             controller::show_toast(
                                 &mut self.state,
                                 now,
