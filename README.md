@@ -206,3 +206,13 @@ setup, the module map, and the build/test/lint workflow, and please read our
   (`nexrad-data`, `nexrad-model`) that decode the raw Level II volumes.
 - Built with **[ply-engine](https://github.com/TheRedDeveloper/ply-engine)**,
   the graphics framework powering the UI and rendering.
+
+## Package for HATOS
+
+Install the Rust `x86_64-unknown-linux-musl` target, a native x86-64 musl C compiler, and Python 3.11 or newer. Point `HATOS_SOURCE` at a HATOS checkout containing the [Hat Rack package builder](https://github.com/OpenHATOS/hatos/wiki/Hat-Rack-RFC).
+
+```sh
+HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
+```
+
+The archive is written under `target/hatos/`. The **Package for HATOS** workflow builds the same archive and attaches it to a manual run. Supply the HATOS builder commit when dispatching the workflow. The build produces an application archive for the catalog publisher to hash and include in a signed bundle. The package declares an Iced Wayland entry. The current static musl build fails during Wayland initialization with `NoWaylandLib`. Hat Rack launch support remains pending a compatible Wayland backend.
