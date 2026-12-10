@@ -53,6 +53,20 @@ install_runtime libgcc_s.so.1 libgcc-s1 libgcc
 install_runtime libffi.so.8 libffi8 libffi
 install_runtime libwayland-client.so.0 libwayland-client0 libwayland-client
 install_runtime libxkbcommon.so.0 libxkbcommon0 libxkbcommon
+
+# Older libxkbcommon needs the include tree even for a compositor-supplied keymap.
+install -d "$stage/runtime/xkb"
+cp -RL /usr/share/X11/xkb/. "$stage/runtime/xkb/"
+if command -v dpkg-query >/dev/null && dpkg-query -W xkb-data >/dev/null 2>&1; then
+    dpkg-query -W -f='${binary:Package} ${Version} ${source:Package} ${source:Version}\n' xkb-data \
+        >> "$stage/runtime-packages.txt"
+    install -D -m 0644 /usr/share/doc/xkb-data/copyright "$stage/licenses/xkb-data/copyright"
+else
+    rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE} %{SOURCERPM}\n' xkeyboard-config \
+        >> "$stage/runtime-packages.txt"
+    install -D -m 0644 /usr/share/licenses/xkeyboard-config/COPYING \
+        "$stage/licenses/xkeyboard-config/COPYING"
+fi
 # Refuse a runtime that only resolves on the packaging host.
 for elf in "$stage/bin/rustywx" "$stage/runtime/libwayland-client.so.0" "$stage/runtime/libxkbcommon.so.0"; do
     "$stage/runtime/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$stage/runtime" --list "$elf" |

@@ -16,6 +16,9 @@ fn main() -> io::Result<()> {
         .arg(payload.join("bin/rustywx"))
         .args(env::args_os().skip(1))
         .env("ICED_BACKEND", "tiny-skia");
+    if env::var_os("XKB_CONFIG_ROOT").is_none() {
+        command.env("XKB_CONFIG_ROOT", runtime.join("xkb"));
+    }
     if env::var_os("SSL_CERT_FILE").is_none() {
         command.env("SSL_CERT_FILE", runtime.join("ca-certificates.crt"));
     }

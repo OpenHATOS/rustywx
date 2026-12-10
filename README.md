@@ -209,7 +209,7 @@ setup, the module map, and the build/test/lint workflow, and please read our
 
 ## Package for HATOS
 
-Use an x86-64 GNU/Linux build host with Rust's GNU and musl targets, Python 3.11 or newer, and the distribution's Wayland client, XKB, libffi, and CA certificate packages. Point `HATOS_SOURCE` at a checkout with the [Hat Rack package builder](https://github.com/OpenHATOS/hatos/wiki/Hat-Rack-RFC).
+Use an x86-64 GNU/Linux build host with Rust's GNU and musl targets, Python 3.11 or newer, and the distribution's Wayland client, XKB library and layout data, libffi, and CA certificate packages. Point `HATOS_SOURCE` at a checkout with the [Hat Rack package builder](https://github.com/OpenHATOS/hatos/wiki/Hat-Rack-RFC).
 
 ```sh
 HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
@@ -217,6 +217,6 @@ HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
 
 The archive is written under `target/hatos/`. The **Package for HATOS** workflow packages on Ubuntu 24.04. Supply the HATOS builder commit when dispatching it. The catalog publisher signs and distributes the resulting archive separately.
 
-The Wayland entry is a static launcher. It starts RustyWX with software rendering and bundled runtime libraries built for the same distribution as the application. The archive records the runtime source package versions and includes the distribution's library license notices. Review the build host's CA bundle before distribution, or provide an approved PEM bundle through `HATOS_CA_BUNDLE`. The archive records its SHA-256 digest. At launch, `SSL_CERT_FILE` can override the bundled CA file.
+The Wayland entry is a static launcher. It starts RustyWX with software rendering and bundled runtime libraries built for the same distribution as the application. The archive records the runtime source package versions and includes the distribution's runtime license notices. The launcher uses the bundled XKB layout tree unless `XKB_CONFIG_ROOT` is set. Review the build host's CA bundle before distribution, or provide an approved PEM bundle through `HATOS_CA_BUNDLE`. The archive records its SHA-256 digest. At launch, `SSL_CERT_FILE` can override the bundled CA file.
 
-Rack passes the app's persistent directory to the launcher. RustyWX uses separate configuration, data, and cache paths inside it. The Fedora-built package passed signed import, installed-file verification, and a launcher smoke test in x86-64 Linux QEMU.
+Rack passes the app's persistent directory to the launcher. RustyWX uses separate configuration, data, and cache paths inside it. The Fedora and Ubuntu packages passed signed import, installed-file verification, and launcher smoke tests in x86-64 Linux QEMU.
