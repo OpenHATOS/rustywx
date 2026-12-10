@@ -215,7 +215,7 @@ Use an x86-64 GNU/Linux build host with Rust's GNU and musl targets, Python 3.11
 HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
 ```
 
-The archive is written under `target/hatos/`. The **Package for HATOS** workflow packages on Ubuntu 24.04. Supply the HATOS builder commit when dispatching it. The catalog publisher signs and distributes the resulting archive separately.
+The archive is written under `target/hatos/`. The **Package for HATOS** workflow builds and attaches an archive on relevant pull requests using a pinned HATOS builder. Supply the builder commit when dispatching a manual run. The catalog publisher signs and distributes the resulting archive separately.
 
 The Wayland entry is a static launcher. It starts RustyWX with software rendering and bundled runtime libraries built for the same distribution as the application. The archive records the runtime source package versions and includes the distribution's runtime license notices. The launcher uses the bundled XKB layout tree unless `XKB_CONFIG_ROOT` is set. Review the build host's CA bundle before distribution, or provide an approved PEM bundle through `HATOS_CA_BUNDLE`. The archive records its SHA-256 digest. At launch, `SSL_CERT_FILE` can override the bundled CA file.
 
