@@ -31,7 +31,7 @@ jobs:
       - name: Install packaging prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools python3
+          sudo apt-get install -y musl-tools python3 ca-certificates libgcc-s1 libffi8 libwayland-client0 libxkbcommon0
       - name: Build Hat Rack package
         env:
           HATOS_SOURCE: ${{ github.workspace }}/hatos-source
